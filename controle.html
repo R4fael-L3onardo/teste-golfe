@@ -6,119 +6,210 @@
 <title>Controle do minigolfe</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
-  body{background:#0e1320;color:#eef2ff;font:16px/1.4 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;gap:12px;padding:16px;text-align:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none}
-  button{font:inherit;font-weight:700;border:0;border-radius:18px;padding:16px}
-  #estado{color:#93a0bd}
-  #tac{font-size:22px;font-weight:800}
+  body{background:#0e1320;color:#eef2ff;font:16px/1.4 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;gap:12px;padding:16px;text-align:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;overflow:hidden}
+  button{font:inherit;font-weight:700;border:0;border-radius:18px;padding:14px;color:inherit;touch-action:none}
+  #topo{display:flex;justify-content:space-between;color:#93a0bd;font-size:14px}
+  #dica{min-height:68px;font-size:17px;display:flex;align-items:center;justify-content:center}
   #ativar,#denovo{background:#c6f36b;color:#17210a}
-  #segure{flex:1;background:#f29468;color:#2a1206;font-size:22px}
-  #segure.on{background:#c6f36b}
-  #segure:disabled{opacity:.35}
+  #segure{flex:1;background:#f29468;color:#2a1206;font-size:24px}
+  #segure.calibrar{background:#7cc4ff;color:#06223a}
+  #segure.on{background:#c6f36b;color:#17210a}
+  #segure.off{opacity:.35}
+  #opcoes{display:flex;gap:10px}
+  #opcoes button{flex:1;background:#222b40;font-size:14px}
   [hidden]{display:none!important}
 </style>
 </head>
 <body>
-  <p id="estado">Conectando ao computador…</p>
-  <p id="tac">Tacadas: 0</p>
+  <div id="topo"><span id="estado">Conectando ao computador…</span><span id="tac">Tacadas: 0</span></div>
   <p id="dica">Segure o celular firme e tenha espaço em volta.</p>
   <button id="ativar" disabled>Ativar sensor de movimento</button>
-  <button id="segure" hidden disabled>Segure aqui, balance e solte</button>
+  <button id="segure" hidden></button>
   <button id="denovo" hidden>Jogar de novo</button>
+  <div id="opcoes"><button id="mao"></button><button id="refazer" hidden>Refazer teste</button></div>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-let con = null, segurando = false, pico = 0, ultimoAlfa = null, acumulado = 0, ultimoEnvio = 0;
-let g = null, g0 = null, eixo = null, angulo = 0, sensor = false;
-const enviar = m => con?.open && con.send(m);
+const GRAU = Math.PI/180;
+const RECUO = 20, BOLA = 5, MINIMA = 60;   // graus para valer o recuo, ponto da batida, velocidade mínima (°/s)
 
+let con = null, podeJogar = false, canhoto = false;
+let fase = 'calibrar';                     // calibrar | mirar | armado | recuo | espera (até soltar o dedo)
+let q = null, qAntes = null, q0 = null;    // orientação agora, na leitura anterior e com a bola marcada
+let costas = null;                         // eixo horizontal do movimento "para trás"
+let hist = [], miraHist = [], miraAcum = 0, giroSuave = 0, tAntes = 0, ultimoEnvio = 0;
+try { canhoto = localStorage.getItem('canhoto') === '1'; } catch {}
+
+const enviar = m => con?.open && con.send(m);
 setInterval(() => enviar({t:'vivo'}), 1000);
 addEventListener('pagehide', () => con?.close());
 
+/* ---------- conexão ---------- */
 const sala = new URLSearchParams(location.search).get('sala');
-if (!sala) $('estado').textContent = 'Abra este controle pelo QR code da tela do computador.';
+if (!sala) $('estado').textContent = 'Abra pelo QR code da tela do computador.';
 else {
   const peer = new Peer();
   peer.on('open', () => {
     con = peer.connect(sala, {reliable:true});
-    con.on('open', () => { $('estado').textContent = '● Conectado ao computador'; $('ativar').disabled = false; });
+    con.on('open', () => { $('estado').textContent = '● Conectado'; $('ativar').disabled = false; enviar({t:'mao', canhoto}); });
     con.on('data', m => {
       if (m.t !== 'estado') return;
       $('tac').textContent = `Tacadas: ${m.tacadas}`;
-      $('segure').disabled = !m.pode;
+      podeJogar = m.pode;
       $('denovo').hidden = !m.fim;
+      desenhar();
     });
-    con.on('close', () => { $('estado').textContent = 'Conexão perdida. Leia o QR code de novo.'; $('segure').disabled = true; });
+    con.on('close', () => { $('estado').textContent = 'Conexão perdida. Leia o QR code de novo.'; podeJogar = false; desenhar(); });
   });
   peer.on('error', e => $('estado').textContent = 'Não conectou (' + e.type + '). Leia o QR code de novo.');
 }
 
-function orientacao(e) {
-  if (e.alpha === null) return;
-  if (ultimoAlfa !== null && !segurando) {
-    const d = ((e.alpha - ultimoAlfa + 540) % 360) - 180;
-    if (Math.abs(d) < 30) acumulado -= d;   // saltos grandes são ruído do sensor
-  }
-  ultimoAlfa = e.alpha;
-  if (Math.abs(acumulado) > .3 && Date.now() - ultimoEnvio > 40) {
-    enviar({t:'mira', d:acumulado}); acumulado = 0; ultimoEnvio = Date.now();
-  }
-}
-
-// ângulo do balanço: quanto a gravidade "girou" desde que o botão foi apertado
-function medirBalanco() {
-  if (!g0 || !g) return;
-  const c = [g0[1]*g[2]-g0[2]*g[1], g0[2]*g[0]-g0[0]*g[2], g0[0]*g[1]-g0[1]*g[0]];
-  const n = Math.hypot(...c), a = Math.atan2(n, g0[0]*g[0]+g0[1]*g[1]+g0[2]*g[2]);
-  if (!eixo && a > .18) eixo = c.map(v => v/n);      // o primeiro movimento é o recuo
-  const sinal = eixo && c[0]*eixo[0]+c[1]*eixo[1]+c[2]*eixo[2] < 0 ? -1 : 1;
-  angulo = Math.max(-1.2, Math.min(1.4, sinal*a));
-}
-
-function movimento(e) {
-  const r = e.rotationRate, a = e.accelerationIncludingGravity;
-  if (!r || r.alpha === null) return;
-  sensor = true;
-  if (a && a.x !== null) g = g ? [g[0]*.7+a.x*.3, g[1]*.7+a.y*.3, g[2]*.7+a.z*.3] : [a.x,a.y,a.z];
-  if (!segurando) return;
-  pico = Math.max(pico, Math.hypot(r.alpha, r.beta, r.gamma));
-  medirBalanco();
-  if (Date.now() - ultimoEnvio > 40) { enviar({t:'balanco', a:angulo, pico}); ultimoEnvio = Date.now(); }
-}
-
-$('ativar').onclick = async () => {
-  try {
-    for (const Ev of [window.DeviceMotionEvent, window.DeviceOrientationEvent])
-      if (Ev?.requestPermission && await Ev.requestPermission() !== 'granted') throw new Error('negado');
-  } catch {
-    $('dica').textContent = 'O acesso ao sensor foi negado. Recarregue e permita.'; return;
-  }
-  addEventListener('devicemotion', movimento);
-  addEventListener('deviceorientation', orientacao);
-  navigator.wakeLock?.request('screen').catch(() => {});
-  $('ativar').hidden = true;
-  setTimeout(() => {
-    if (!sensor) { $('dica').textContent = 'Nenhum dado do sensor neste aparelho.'; $('ativar').hidden = false; return; }
-    $('segure').hidden = false;
-    $('dica').textContent = 'Gire o celular para mirar. Depois segure o botão e faça a tacada.';
-  }, 1000);
+/* ---------- tela ---------- */
+const TEXTO = {
+  calibrar: ['Fique de lado para a tela, com o celular apontado para o chão, como um taco.', 'Teste: segure aqui e leve o celular para trás'],
+  mirar:    ['Gire o punho para mirar.', 'Segure para travar a mira'],
+  armado:   ['Mira travada. Leve o braço para trás.', 'Continue segurando'],
+  recuo:    ['Agora desça o braço e bata na bola!', 'Continue segurando'],
+  espera:   ['', 'Solte o dedo']
 };
+let aviso = '';
+function desenhar() {
+  const b = $('segure'), livre = podeJogar || fase === 'calibrar' || fase === 'espera';
+  $('dica').textContent = $('segure').hidden ? $('dica').textContent
+    : aviso || (livre ? TEXTO[fase][0] : 'Espere a bola parar.');
+  b.textContent = livre ? TEXTO[fase][1] : '…';
+  b.className = !livre ? 'off' : fase === 'calibrar' ? 'calibrar' : fase === 'mirar' ? '' : 'on';
+  $('mao').textContent = canhoto ? 'Canhoto (trocar)' : 'Destro (trocar)';
+}
+function irPara(f, texto = '') { fase = f; aviso = texto; desenhar(); }
 
+/* ---------- orientação do celular (quaternions) ---------- */
+const mul = (a,b) => [
+  a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3], a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2],
+  a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1], a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0]];
+const inv = a => [a[0],-a[1],-a[2],-a[3]];
+const curto = a => a[0] < 0 ? a.map(v => -v) : a;
+function lerOrientacao(e) {
+  const x = e.beta*GRAU/2, y = e.gamma*GRAU/2, z = e.alpha*GRAU/2;
+  const cx=Math.cos(x), cy=Math.cos(y), cz=Math.cos(z), sx=Math.sin(x), sy=Math.sin(y), sz=Math.sin(z);
+  return [cx*cy*cz-sx*sy*sz, sx*cy*cz-cx*sy*sz, cx*sy*cz+sx*cy*sz, cx*cy*sz+sx*sy*cz];
+}
+// Balanço desde a marca da bola, já sem o giro em torno da vertical (punho ou corpo virando)
+function balanco() {
+  const d = curto(mul(q, inv(q0)));
+  const n = Math.hypot(d[0],d[3]) || 1, s = mul(d, [d[0]/n,0,0,-d[3]/n]);
+  const m = Math.hypot(s[1],s[2]);
+  return {w:s[0], x:s[1], y:s[2], graus:2*Math.atan2(m,s[0])/GRAU, eixo:m ? [s[1]/m,s[2]/m] : [0,0]};
+}
+
+function leitura(e) {
+  if (e.alpha === null || e.beta === null) return;
+  const agora = performance.now();
+  qAntes = q; q = lerOrientacao(e);
+  if (!qAntes) { tAntes = agora; return; }
+  const dt = Math.max(.004, Math.min(.1,(agora-tAntes)/1000)); tAntes = agora;
+  if (fase === 'mirar') mirar(agora, dt);
+  else if (q0 && fase !== 'espera') balancar(agora);
+}
+
+// Mira: giro do punho em torno do comprimento do celular
+function mirar(agora, dt) {
+  const d = curto(mul(inv(qAntes), q));
+  const paraCima = 2*(q[2]*q[3]+q[0]*q[1]) > .5;               // celular de pé inverte o sentido
+  const giro = 2*d[2]/GRAU * (paraCima ? -1 : 1);
+  giroSuave += (Math.abs(giro)/dt - giroSuave)*.3;
+  const passo = giro * Math.max(0, Math.min(1,(giroSuave-2)/12)); // parado não treme; devagar fica fino
+  miraAcum += passo;
+  miraHist.push([agora,passo]);
+  while (miraHist[0] && agora-miraHist[0][0] > 150) miraHist.shift();
+  if (Math.abs(miraAcum) > .05 && agora-ultimoEnvio > 33) { enviar({t:'mira', d:miraAcum}); miraAcum = 0; ultimoEnvio = agora; }
+}
+
+function balancar(agora) {
+  const b = balanco();
+  if (fase === 'calibrar') {
+    if (b.graus > 35) { costas = b.eixo; navigator.vibrate?.(60); irPara('espera', 'Pronto, entendi o teu lado!'); }
+    return;
+  }
+  // confere o lado de novo a cada recuo, para aceitar pequenas mudanças de posição
+  if (fase === 'armado' && b.graus > RECUO && b.eixo[0]*costas[0]+b.eixo[1]*costas[1] > .5) {
+    costas = b.eixo; irPara('recuo'); hist = [];
+  }
+  const a = 2*Math.atan2(b.x*costas[0]+b.y*costas[1], b.w)/GRAU;
+  hist.push([agora,a]);
+  while (agora-hist[0][0] > 150) hist.shift();
+
+  if (fase === 'recuo' && a <= BOLA) {
+    const v = velocidade();
+    if (v >= MINIMA) {
+      enviar({t:'tacada', v}); navigator.vibrate?.(40);
+      irPara('espera', 'Bateu!'); return;
+    }
+    irPara('armado', 'Muito devagar, não bateu. Leve o braço para trás de novo.');
+  }
+  if (agora-ultimoEnvio > 25) { enviar({t:'balanco', a:a*GRAU}); ultimoEnvio = agora; }
+}
+// Maior velocidade de descida logo antes da bola, medida em trechos de ~40 ms
+function velocidade() {
+  let v = 0;
+  for (let i=0;i<hist.length;i++) for (let j=i+1;j<hist.length;j++) {
+    const dt = hist[j][0]-hist[i][0];
+    if (dt >= 35) { v = Math.max(v,(hist[i][1]-hist[j][1])/dt*1000); break; }
+  }
+  return v;
+}
+
+/* ---------- toque ---------- */
 const botao = $('segure');
 botao.addEventListener('contextmenu', e => e.preventDefault());
 botao.addEventListener('pointerdown', e => {
+  if (!q || q0 || (fase !== 'calibrar' && !(fase === 'mirar' && podeJogar))) return;
   botao.setPointerCapture(e.pointerId);
-  segurando = true; pico = 0; angulo = 0; eixo = null; g0 = g && [...g];
-  botao.classList.add('on');
+  q0 = q; hist = [];
+  if (fase === 'calibrar') { aviso = 'Isso, agora leve o celular para trás.'; desenhar(); return; }
+  // desfaz o tremor que o próprio toque causou na mira
+  enviar({t:'mira', d:miraAcum - miraHist.reduce((s,m) => s+m[1],0)});
+  miraAcum = 0; miraHist = [];
+  enviar({t:'balanco', a:0});
+  irPara('armado');
 });
 function soltar() {
-  if (!segurando) return;
-  segurando = false; botao.classList.remove('on');
-  enviar({t:'tacada', pico});
-  navigator.vibrate?.(40);
+  if (!q0) return;
+  q0 = null; giroSuave = 0; miraHist = []; miraAcum = 0;
+  enviar({t:'solta'});
+  if (fase === 'calibrar') irPara('calibrar', 'Foi pouco. Segure e leve o celular mais para trás.');
+  else irPara('mirar', fase === 'espera' ? '' : 'Cancelada, não contou. Gire o punho para mirar.');
 }
 botao.addEventListener('pointerup', soltar);
 botao.addEventListener('pointercancel', soltar);
+
+$('mao').onclick = () => {
+  canhoto = !canhoto;
+  try { localStorage.setItem('canhoto', canhoto ? '1' : '0'); } catch {}
+  enviar({t:'mao', canhoto});
+  irPara('calibrar');   // o "para trás" muda de lado
+};
+$('refazer').onclick = () => irPara('calibrar');
 $('denovo').onclick = () => enviar({t:'denovo'});
+
+$('ativar').onclick = async () => {
+  try {
+    if (window.DeviceOrientationEvent?.requestPermission && await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('negado');
+  } catch {
+    $('dica').textContent = 'O acesso ao sensor foi negado. Recarregue e permita.'; return;
+  }
+  addEventListener('deviceorientation', leitura);
+  navigator.wakeLock?.request('screen').catch(() => {});
+  // tela cheia e em pé: balançar o celular não pode girar a página
+  try { await document.documentElement.requestFullscreen?.(); await screen.orientation?.lock?.('portrait'); } catch {}
+  $('ativar').hidden = true;
+  setTimeout(() => {
+    if (!q) { $('dica').textContent = 'Nenhum dado do sensor neste aparelho.'; $('ativar').hidden = false; return; }
+    $('segure').hidden = $('refazer').hidden = false;
+    desenhar();
+  }, 1000);
+};
+desenhar();
 </script>
 </body>
 </html>

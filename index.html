@@ -68,13 +68,13 @@ const PECAS = [
   ['straight',2,-2,90], ['corner',3,-2,0], ['straight',3,-3,0], ['hole-round',3,-4,180]
 ];
 const INICIO = [.22,.1], FURO = [3,-4], CAMINHO = [[.22,-.7],[.22,-1.4],[.1,-2],[1,-2],[3,-2],[3,-4]];
-const PISO = .063, R = .052;
+const PISO = .063, R = .052, INCLINA = .62;
 
 let total = 0, tacadas = 0, mira = 0, ligado = false, afundando = 0, fim = false, golpe = 1;
 const bola = { x:0, z:0, vx:0, vz:0 };
 const paredes = [];
 
-let cena, camera, render, malhaBola, taco, pas, moinho, pontos = [];
+let cena, camera, render, malhaBola, taco, corpoTaco, pas, moinho, pontos = [];
 let verMapa = false, intro = 0, giroCam = null;
 const geralPos = new THREE.Vector3(), geralAlvo = new THREE.Vector3(1.5,0,-2);
 const camPos = new THREE.Vector3(), camAlvo = new THREE.Vector3();
@@ -154,11 +154,20 @@ async function montarCena() {
   taco = new THREE.Group();
   const eixo = new THREE.Group(), c = modelos['club-red'];
   c.scale.setScalar(.6); c.position.y = .769*.6; sombra(c);
-  eixo.add(c); taco.add(eixo); cena.add(taco);
+  c.rotation.y = Math.PI/2;            // a face do taco, e não a ponta, olha para a bola
+  corpoTaco = new THREE.Group(); corpoTaco.matrixAutoUpdate = false; corpoTaco.add(c);
+  empunhar(false);
+  eixo.add(corpoTaco); taco.add(eixo); cena.add(taco);
   for (let i=0;i<8;i++) {
     const p = new THREE.Mesh(new THREE.SphereGeometry(.022,8,6), new THREE.MeshBasicMaterial({color:0xffffff}));
     cena.add(p); pontos.push(p);
   }
+}
+
+// O cabo inclina para o lado do jogador (destro fica à esquerda da bola); a cabeça segue reta no chão
+function empunhar(canhoto) {
+  corpoTaco.matrix.set(1,canhoto ? INCLINA : -INCLINA,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
+  corpoTaco.matrixWorldNeedsUpdate = true;
 }
 
 // Calcula a visão do mapa: afasta até a pista inteira caber na tela
@@ -218,7 +227,7 @@ function mirarNoCaminho() {
 
 function carregar() {
   Object.assign(bola,{x:INICIO[0], z:INICIO[1], vx:0, vz:0});
-  tacadas = 0; afundando = 0; fim = false; golpe = 1; mirarNoCaminho();
+  tacadas = 0; afundando = 0; passagem = null; balanco = null; balancoVis = 0; fim = false; golpe = 1; mirarNoCaminho();
   $('denovo').style.display = 'none';
   verMapa = false; intro = 2.2; giroCam = null; $('mapa').textContent = 'Ver mapa';
   hud();
@@ -234,7 +243,7 @@ function aviso(t,ms) {
 const parada = () => !bola.vx && !bola.vz;
 const pode = () => ligado && parada() && !afundando && !fim && golpe >= 1;
 
-let forcaGolpe = 0;
+let forcaGolpe = 0, passagem = null;   // passagem: o taco segue em frente depois de bater
 function tacar(p) {
   if (!pode() || p < .05) return;
   forcaGolpe = p; golpe = 0;   // o taco desce e só então a bola sai
@@ -244,7 +253,7 @@ function soltarBola() {
   const v = .7 + forcaGolpe*5.3;
   bola.vx = Math.sin(mira)*v; bola.vz = -Math.cos(mira)*v;
   tacadas++; hud();
-  navigator.vibrate?.(30);
+  passagem = {t:0, x:bola.x, z:bola.z, mira, amp:.35 + forcaGolpe*.9};
 }
 
 function distSeg(x,z,[ax,az,bx,bz]) {
@@ -280,7 +289,7 @@ function entrou() {
 }
 
 // Teclado (reserva, caso o celular não conecte)
-let carregando = false, forca = 0, balanco = null, pico = 0, con = null;
+let carregando = false, forca = 0, balanco = null, balancoVis = 0, con = null;
 const mostrarForca = p => forca = p;
 addEventListener('keydown', e => {
   if (e.key === 'ArrowLeft' && pode()) mira -= .05;
@@ -291,7 +300,7 @@ addEventListener('keyup', e => {
   if (e.code === 'Space' && carregando) { carregando = false; tacar(forca); mostrarForca(0); }
 });
 
-// Força: o celular manda o pico do giro (°/s) e a conversão é feita aqui
+// Força: o celular manda a velocidade do braço ao passar pela bola (°/s) e a conversão é feita aqui
 function forcaDoPico(v) {
   const max = 40 + 560 / ($('sens').value/100);
   return Math.max(0, Math.min(1, (v-40)/(max-40)));
@@ -307,21 +316,22 @@ function receber(m) {
   visto = Date.now();
   if (!ligado) { ligado = true; $('qr').style.display = 'none'; }
   if (m.t === 'mira' && pode()) mira += m.d*Math.PI/180;
-  else if (m.t === 'balanco' && pode()) { balanco = m.a; forca = forcaDoPico(m.pico); }
+  else if (m.t === 'balanco' && pode()) { if (balanco === null) balancoVis = 0; balanco = m.a; }
+  else if (m.t === 'solta') balanco = null;
+  else if (m.t === 'mao') empunhar(m.canhoto);
   else if (m.t === 'tacada') {
-    const f = forcaDoPico(m.pico);
-    balanco = null; forca = 0;
-    if (pode() && f > 0) {
-      $('ultima').textContent = `Última tacada: ${Math.round(f*100)}% (pico ${Math.round(m.pico)} °/s)`;
-      tacar(f);
-    }
+    balanco = null;
+    if (!pode()) return;
+    forcaGolpe = Math.max(.05, forcaDoPico(m.v));
+    $('ultima').textContent = `Última tacada: ${Math.round(forcaGolpe*100)}% (${Math.round(m.v)} °/s)`;
+    soltarBola();                      // o celular já passou pela bola: sai na hora
   }
   else if (m.t === 'denovo' && fim) $('denovo').click();
 }
 
 // o celular manda um sinal por segundo; sem ele, a tela volta a mostrar o código
 let visto = 0;
-function desligar() { ligado = false; balanco = null; forca = 0; $('qr').style.display = 'flex'; }
+function desligar() { ligado = false; balanco = null; $('qr').style.display = 'flex'; }
 setInterval(() => { if (ligado && Date.now() - visto > 5000) desligar(); }, 1000);
 
 function abrirSala() {
@@ -363,16 +373,20 @@ function laco(agora) {
   malhaBola.position.set(bola.x, PISO + R - afundando*.14, bola.z);
   if (pas) pas.rotation.z += dt*1.4;
 
-  // taco: recua com a força puxada no celular e desce na tacada
-  const mostrar = !afundando && !fim && parada();
-  taco.visible = mostrar;
+  // taco: acompanha o braço, bate e segue em frente
+  if (passagem && (passagem.t += dt/.5) >= 1) passagem = null;
+  const mostrar = passagem || (!afundando && !fim && parada());
+  taco.visible = !!mostrar;
   if (mostrar) {
-    taco.position.set(bola.x - Math.sin(mira)*(R+.035), PISO, bola.z + Math.cos(mira)*(R+.035));
-    taco.rotation.y = -mira;
-    const recuo = golpe < 1 ? forcaGolpe*(1-golpe) : balanco !== null ? balanco/1.25 : forca;
-    const eixo = taco.children[0];
+    const o = passagem || {x:bola.x, z:bola.z, mira}, d = R + .02;
+    taco.position.set(o.x - Math.sin(o.mira)*d, PISO, o.z + Math.cos(o.mira)*d);
+    taco.rotation.y = -o.mira;
+    if (balanco !== null) balancoVis += (balanco-balancoVis)*Math.min(1,dt*30);
+    else balancoVis *= Math.exp(-dt*12);
+    const eixo = taco.children[0], L = .42;
     // gira em torno do topo do taco, como um pêndulo
-    const a = recuo*1.25, L = .42;
+    const a = passagem ? -passagem.amp*Math.sin(Math.min(1,passagem.t*1.6)*Math.PI/2)
+      : golpe < 1 ? forcaGolpe*(1-golpe)*1.25 : Math.max(-.12, Math.min(1.7, balancoVis)) + forca*1.25;
     eixo.rotation.x = -a;
     eixo.position.set(0, L*(1-Math.cos(a)), L*Math.sin(a));
   }
