@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Raquete</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0e1320;color:#eef2ff;font:16px/1.4 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;gap:12px;padding:16px;text-align:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none;overflow:hidden}
+  button{font:inherit;font-weight:700;border:0;border-radius:18px;padding:14px;color:inherit;background:#222b40}
+  #ativar,#denovo{background:#ffd23f;color:#2a2000}
+  #estado{color:#93a0bd;font-size:14px}
+  #raquete{flex:1;border-radius:28px;background:#e23b3b;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;font-size:22px;font-weight:700;padding:16px;transition:background .15s}
+  #raquete.toc{background:#ffd23f;color:#2a2000}
+  #raquete b{font-size:64px;line-height:1;font-variant-numeric:tabular-nums}
+  #diag{color:#93a0bd;font-size:12px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+  <p id="estado">Conectando ao computador…</p>
+  <div id="raquete"><b id="placar"></b><span id="dica">Segure o celular bem firme e tenha espaço em volta.</span></div>
+  <button id="ativar" disabled>Ativar sensor de movimento</button>
+  <button id="centro" hidden>Centralizar raquete</button>
+  <button id="denovo" hidden>Jogar de novo</button>
+  <p id="diag"></p>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id), GRAU = Math.PI/180;
+const LIMITE = 260, REPOUSO = 150;       // °/s para contar como golpe e para liberar o próximo
+let con = null, ativo = false, atraso = 0, leituras = 0, ultimoPico = 0, erro = '';
+let q = null, rumo = 0, hist = [], envio = 0;
+let livre = true, pico = 0, inicio = 0;
+const enviar = m => con?.open && con.send(m);
+addEventListener('error', e => erro = e.message);
+addEventListener('unhandledrejection', e => erro = String(e.reason?.message || e.reason));
+addEventListener('pagehide', () => con?.close());
+
+const mul = (a,b) => [
+  a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3], a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2],
+  a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1], a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0]];
+const inv = a => [a[0],-a[1],-a[2],-a[3]];
+const girar = (r,v) => mul(mul(r,[0,...v]),inv(r)).slice(1);
+
+function orientacao(e) {
+  if (e.alpha === null || e.beta === null) return;
+  const x = e.beta*GRAU/2, y = e.gamma*GRAU/2, z = e.alpha*GRAU/2;
+  const cx=Math.cos(x), cy=Math.cos(y), cz=Math.cos(z), sx=Math.sin(x), sy=Math.sin(y), sz=Math.sin(z);
+  const primeira = !q, agora = performance.now();
+  q = [cx*cy*cz-sx*sy*sz, sx*cy*cz-cx*sy*sz, cx*sy*cz+sx*cy*sz, cx*cy*sz+sx*sy*cz];
+  leituras++;
+  if (primeira) centralizar();
+  hist.push([agora,q]); while (agora-hist[0][0] > 90) hist.shift();
+  if (agora-envio > 30) { envio = agora; enviar({t:'r', q:mul([Math.cos(rumo/2),0,0,-Math.sin(rumo/2)],q).map(v => +v.toFixed(3))}); }
+}
+// Guarda para onde fica a tela do computador: a ponta do celular, ou as costas dele se estiver de pé
+function centralizar() {
+  if (!q) return;
+  let d = girar(q,[0,1,0]); if (Math.hypot(d[0],d[1]) < .5) d = girar(q,[0,0,-1]);
+  rumo = Math.atan2(-d[0],d[1]);
+}
+// Giro recente em torno da vertical: positivo = braço indo para a esquerda
+function ladoDoGolpe() {
+  if (hist.length < 2) return 1;
+  let d = mul(hist[hist.length-1][1],inv(hist[0][1])); if (d[0] < 0) d = d.map(v => -v);
+  return Math.abs(d[3]) < .25*Math.hypot(d[1],d[2],d[3]) ? 1 : Math.sign(d[3]) || 1;
+}
+function movimento(e) {
+  const r = e.rotationRate; if (!r || r.alpha === null) return;
+  const v = Math.hypot(r.alpha,r.beta,r.gamma), agora = performance.now();
+  if (livre && v > LIMITE) { livre = false; pico = v; inicio = agora; enviar({t:'golpe', v, lado:ladoDoGolpe()}); }
+  else if (!livre) {
+    if (v > pico) { pico = v; if (agora-inicio < 250) enviar({t:'pico', v}); }
+    if (v < REPOUSO && agora-inicio > 70) { livre = true; ultimoPico = pico; }
+  }
+}
+
+setInterval(() => {
+  const texto = `t1 · sensor ${leituras}/s · atraso ${atraso} ms · pico ${Math.round(ultimoPico)} °/s${erro ? ' · erro: ' + erro : ''}`;
+  leituras = 0; $('diag').textContent = texto;
+  if (ativo) enviar({t:'vivo', p:performance.now(), atraso, texto});
+}, 1000);
+
+let audio = null;
+function toc(f) {
+  $('raquete').classList.add('toc'); setTimeout(() => $('raquete').classList.remove('toc'), 140); navigator.vibrate?.(25);
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = 'triangle'; o.frequency.setValueAtTime(1300,t); o.frequency.exponentialRampToValueAtTime(700,t+.03);
+  g.gain.setValueAtTime(.4+f*.5,t); g.gain.exponentialRampToValueAtTime(.001,t+.09); o.connect(g).connect(audio.destination); o.start(t); o.stop(t+.09);
+}
+
+const sala = new URLSearchParams(location.search).get('sala');
+if (!sala) $('estado').textContent = 'Abra pelo QR code da tela do computador.';
+else {
+  const peer = new Peer();
+  peer.on('open', () => {
+    con = peer.connect(sala,{reliable:true});
+    con.on('open', () => { $('estado').textContent = '● Conectado'; $('ativar').disabled = false; });
+    con.on('data', m => {
+      if (m.t === 'eco') atraso = Math.round((performance.now()-m.p)/2);
+      else if (m.t === 'toc') toc(m.f);
+      else if (m.t === 'estado' && ativo) {
+        $('placar').textContent = m.placar.join(' × ');
+        $('dica').textContent = m.saque ? 'Balance para sacar' : m.estado === 'fim' ? 'Fim de jogo' : 'Bata quando o aro fechar';
+        $('denovo').hidden = m.estado !== 'fim';
+      }
+    });
+    con.on('close', () => $('estado').textContent = 'Conexão perdida. Leia o QR code de novo.');
+  });
+  peer.on('error', e => $('estado').textContent = 'Não conectou (' + e.type + '). Leia o QR code de novo.');
+}
+
+$('ativar').onclick = async () => {
+  try { audio = new (window.AudioContext||window.webkitAudioContext)(); audio.resume(); } catch {}
+  try {
+    for (const Ev of [window.DeviceMotionEvent, window.DeviceOrientationEvent])
+      if (Ev?.requestPermission && await Ev.requestPermission() !== 'granted') throw new Error('negado');
+  } catch { $('dica').textContent = 'O acesso ao sensor foi negado. Recarregue e permita.'; return; }
+  addEventListener('deviceorientation', orientacao); addEventListener('devicemotion', movimento);
+  navigator.wakeLock?.request('screen').catch(() => {});
+  (async () => { try { await document.documentElement.requestFullscreen?.(); await screen.orientation?.lock?.('portrait'); } catch {} })();
+  $('dica').textContent = 'Aponte o celular para a tela do computador…';
+  setTimeout(() => {
+    if (!q) { $('dica').textContent = 'Nenhum dado do sensor neste aparelho.'; return; }
+    ativo = true; centralizar(); $('ativar').hidden = true; $('centro').hidden = false;
+    enviar({t:'vivo', p:performance.now(), atraso, texto:'conectado'});
+  }, 1500);
+};
+$('centro').onclick = centralizar;
+$('denovo').onclick = () => enviar({t:'denovo'});
+</script>
+</body>
+</html>

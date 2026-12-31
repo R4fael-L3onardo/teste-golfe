@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tênis de mesa pelo celular</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{background:#0e1320;color:#eef2ff;font:15px/1.4 system-ui,sans-serif;overflow:hidden}
+  canvas{display:block;width:100%;height:100%}
+  main{position:fixed;inset:0}
+  .cartao{background:#0e1320d9;border-radius:14px}
+  #placar{position:absolute;top:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:14px;padding:8px 20px;font-weight:700}
+  #placar b{font-size:32px;line-height:1.1;min-width:24px;text-align:center;font-variant-numeric:tabular-nums}
+  #placar span::before{content:'●';margin-right:6px;opacity:0;color:#ffd23f}
+  #placar span.saca::before{opacity:1}
+  #msg{position:absolute;top:24%;left:50%;transform:translateX(-50%);font-size:clamp(24px,4.4vw,46px);font-weight:800;text-align:center;text-shadow:0 3px 14px #0009;opacity:0;transition:opacity .2s;pointer-events:none;width:92%}
+  #msg.on{opacity:1}
+  #msg small{display:block;font-size:.45em;font-weight:600}
+  #painel{position:absolute;left:14px;bottom:14px;padding:10px 14px;font-size:13px;display:flex;flex-direction:column;gap:6px}
+  #painel input{width:170px;accent-color:#ffd23f;display:block}
+  select,button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:8px 12px;background:#26304a;color:#eef2ff;cursor:pointer}
+  #denovo{position:absolute;left:50%;top:46%;transform:translateX(-50%);background:#ffd23f;color:#2a2000;font-size:18px;padding:12px 22px;display:none}
+  #qr{position:absolute;inset:0;background:#0b1020d9;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:16px}
+  #qr strong{font-size:22px}
+  #codigo{background:#fff;padding:12px;border-radius:12px;min-width:204px;min-height:204px}
+  #link{color:#ffd23f;font-size:12px;word-break:break-all;max-width:340px}
+</style>
+</head>
+<body>
+<main>
+  <canvas id="c"></canvas>
+  <div id="placar" class="cartao"><span id="nEu">Você</span><b id="pEu">0</b>×<b id="pIa">0</b><span id="nIa">Robô</span></div>
+  <div id="msg" role="status"></div>
+  <div id="painel" class="cartao">
+    <span id="diag">Celular: sem sinal ainda</span>
+    <span id="ultimo">Último golpe: ainda nenhum</span>
+    <label>Força do golpe <span id="vSens"></span><input id="sens" type="range" min="50" max="200" step="5" value="100"></label>
+    <label>Robô <select id="nivel"><option value="0">Fácil</option><option value="1">Médio</option><option value="2">Difícil</option></select></label>
+  </div>
+  <button id="denovo">Jogar de novo</button>
+  <div id="qr">
+    <strong id="qrTitulo">Preparando a mesa…</strong>
+    <div id="codigo"></div>
+    <a id="link" target="_blank"></a>
+    <span>Aponte a câmera do celular para o código.</span>
+    <button id="mouse">Testar sem celular (clique para bater)</button>
+  </div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+
+/* ================= regras e física (metros, segundos) ================= */
+const COMP = 2.74, LARG = 1.525, ALT = .76, REDE = .1525, RB = .028, G = 7;
+const PLANO = 1.55;                 // onde cada jogador bate: +PLANO é você, -PLANO o robô
+const PONTOS = 7;
+const JANELA = {cedo:-.34, tarde:.17, ideal:-.07, largura:.2};
+const NIVEIS = [
+  {tempo:1.0,  vel:.6,  erro:.17, abre:.38},
+  {tempo:.84, vel:.95, erro:.11, abre:.52},
+  {tempo:.6, vel:1.5, erro:.07, abre:.6}
+];
+const sorte = (a,b) => a + Math.random()*(b-a);
+const limita = (v,a,b) => Math.max(a,Math.min(b,v));
+
+let T = 0, estado = 'saque', desde = 0, sacador = 0, placar = [0,0], modo = null;
+let bola = null, bateu = 0, quicou = false, prev = null, golpe = null, erroIa = false;
+
+// Um passo da bola; devolve 'quique', 'rede', 'chao' ou null
+function passoBola(b, dt) {
+  const ya = b.y, za = b.z; let ev = null;
+  b.vy -= G*dt; b.x += b.vx*dt; b.y += b.vy*dt; b.z += b.vz*dt;
+  if (za*b.z <= 0 && za !== b.z && Math.abs(b.x) < LARG/2+.15 && b.y > ALT && b.y-RB*.6 < ALT+REDE) {
+    b.z = za; b.vz *= -.1; b.vx *= .3; ev = 'rede';
+  }
+  if (b.vy < 0 && ya >= ALT+RB && b.y < ALT+RB && Math.abs(b.x) < LARG/2+RB && Math.abs(b.z) < COMP/2+RB) {
+    b.y = ALT+RB; ev = 'quique';
+    if (b.depois) { Object.assign(b,b.depois); b.depois = null; }
+    else { b.vy *= -.86; b.vx *= .92; b.vz *= .92; }
+  }
+  if (b.y < RB && b.vy < 0) { b.y = RB; b.vy *= -.6; b.vx *= .7; b.vz *= .7; ev = 'chao'; }
+  return ev;
+}
+// Velocidade para sair de "o" e cair em (x,z) em t segundos, passando por cima da rede
+function mirar(o, x, z, t, naRede) {
+  for (;; t += .03) {
+    const vx = (x-o.x)/t, vz = (z-o.z)/t, vy = (ALT+RB-o.y)/t + G*t/2;
+    const tr = -o.z/vz, y = o.y + vy*tr - G*tr*tr/2;
+    if (naRede) return {vx, vz, vy: vy - (y-(ALT+.07))/tr};
+    if (y > ALT+REDE+RB+.05 || t > 2) return {vx, vz, vy};
+  }
+}
+// Onde e quando a bola chega no plano de quem recebe
+function prever(plano) {
+  const b = {...bola, depois:bola.depois && {...bola.depois}};
+  for (let t=0; t<4; t+=1/240) {
+    const z = b.z; passoBola(b,1/240);
+    if ((z-plano)*(b.z-plano) <= 0 && Math.sign(b.vz) === Math.sign(plano)) return {t:T+t, x:b.x, y:b.y};
+    if (b.y <= RB+.001) return null;
+  }
+  return null;
+}
+function lancar(quem, v) {
+  Object.assign(bola, v); bateu = quem; quicou = false; golpe = null;
+  prev = prever(quem === 0 ? -PLANO : PLANO);
+}
+function sacar(quem, forca = .3, alvoX) {
+  const s = quem === 0 ? 1 : -1;
+  const x = alvoX ?? sorte(-.4,.4);
+  // primeiro quique no próprio lado, depois segue para o outro
+  const p1 = {x:bola.x*.7, y:ALT+RB, z:s*.95}, t = .24;
+  const v = {vx:(p1.x-bola.x)/t, vz:(p1.z-bola.z)/t, vy:(p1.y-bola.y)/t + G*t/2};
+  bola.depois = mirar(p1, x, -s*sorte(.6,.95), quem === 0 ? .8-forca*.2 : NIVEIS[+$('nivel').value].tempo*.85);
+  estado = 'jogo'; desde = T; lancar(quem, v); quicou = 'saque'; toc(.5, quem);
+}
+
+/* ---- golpe do jogador: conta o último dentro da janela ---- */
+function forcaDe(v) { return limita((v-250)/650*($('sens').value/100), 0, 1); }
+function balancou(v, lado, atraso) {
+  const agora = T - atraso;
+  if (estado === 'saque' && sacador === 0 && T-desde > .7) { sacar(0, forcaDe(v), -lado*.25); return true; }
+  if (estado !== 'jogo' || bateu !== 1 || !prev) return false;
+  const d = agora - prev.t;
+  if (d < JANELA.cedo || d > JANELA.tarde) return false;
+  golpe = {v, lado, d};
+  if (T >= prev.t) rebater();
+  return true;
+}
+function rebater() {
+  const e = (golpe.d - JANELA.ideal)/JANELA.largura, f = forcaDe(golpe.v);
+  // adiantado puxa para o lado do movimento, atrasado abre para o outro
+  const x = Math.abs(e) > 1.2 ? Math.sign(e)*golpe.lado*(LARG/2+.22) : limita(e*golpe.lado*.6 + sorte(-.06,.06), -.64, .64);
+  const ms = Math.round((golpe.d-JANELA.ideal)*1000);
+  $('ultimo').textContent = `Último golpe: ${Math.round(f*100)}% (${Math.round(golpe.v)} °/s) · ${Math.abs(ms) < 45 ? 'na hora' : Math.abs(ms) + ' ms ' + (ms < 0 ? 'cedo' : 'tarde')}`;
+  toc(.4+f*.6, 0); raq.impulso = 1;
+  lancar(0, mirar(bola, x, -(.7+f*.45), .84-f*.36));
+  // o robô às vezes erra, mais ainda em bola forte
+  erroIa = Math.random() < NIVEIS[+$('nivel').value].erro + f*.12;
+}
+function roboBate() {
+  const n = NIVEIS[+$('nivel').value], x = sorte(-n.abre,n.abre);
+  toc(.6, 1); robo.impulso = 1;
+  if (erroIa) lancar(1, Math.random() < .5 ? mirar(bola, x, 1, n.tempo, true) : mirar(bola, x, COMP/2+.4, n.tempo));
+  else lancar(1, mirar(bola, x, sorte(.65,1), n.tempo*sorte(.94,1.08)));
+  erroIa = false;
+}
+
+function ponto(quem, motivo) {
+  if (estado !== 'jogo') return;
+  placar[quem]++; estado = 'ponto'; desde = T; prev = null; golpe = null;
+  robo.humor = quem === 1 ? 1 : -1;
+  hud();
+  aviso(`${quem === 0 ? 'Ponto seu!' : 'Ponto do robô'}<small>${motivo}</small>`, 1300);
+  bipe(quem === 0 ? [660,880] : [330,247]);
+}
+function novoSaque() {
+  const [a,b] = placar, soma = a+b;
+  if (Math.max(a,b) >= PONTOS && Math.abs(a-b) >= 2) {
+    estado = 'fim'; bola = null;
+    aviso(a > b ? 'Você venceu! 🏆' : 'O robô venceu');
+    $('denovo').style.display = 'block'; return;
+  }
+  sacador = a >= PONTOS-1 && b >= PONTOS-1 ? soma%2 : Math.floor(soma/2)%2;
+  estado = 'saque'; desde = T; golpe = null; prev = null; robo.humor = 0;
+  bola = {x:0, y:1.02, z:0, vx:0, vy:0, vz:0, depois:null};
+  hud();
+  if (sacador === 0) aviso('Seu saque<small>Balance para sacar</small>', 1600);
+}
+function recomecar() { placar = [0,0]; $('denovo').style.display = 'none'; $('msg').classList.remove('on'); novoSaque(); }
+
+function avancar(dt) {
+  T += dt;
+  if (estado === 'ponto' && T-desde > 1.5) return novoSaque();
+  if (estado === 'saque') {
+    // bola na mão de quem saca
+    const m = sacador === 0 ? raq.pos : robo.pos;
+    bola.x = m.x - (sacador === 0 ? .2 : -.2); bola.z = sacador === 0 ? 1.5 : -1.5;
+    bola.y = 1.02 + Math.abs(Math.sin((T-desde)*3))*.06;
+    if (sacador === 1 && T-desde > 1.3) { robo.impulso = 1; sacar(1); }
+    return;
+  }
+  if (!bola) return;
+  const ev = passoBola(bola,dt);
+  if (ev === 'quique') som(bola.z > 0 ? 520 : 470, .05, .25);
+  if (estado !== 'jogo') return;
+  const outro = bateu === 0 ? 1 : 0, ladoCerto = bateu === 0 ? bola.z < 0 : bola.z > 0;
+  if (ev === 'rede') { quicou = 'rede'; som(140,.12,.3); }
+  if (ev === 'quique') {
+    if (quicou === 'saque') quicou = false;
+    else if (quicou === 'rede' || !ladoCerto) return ponto(outro, 'Na rede');
+    else if (quicou) return ponto(bateu, 'Dois quiques');
+    else quicou = true;
+  }
+  if (ev === 'chao' || Math.abs(bola.z) > 3) return quicou === true ? ponto(bateu, bateu === 0 ? 'O robô não alcançou' : 'Passou por você') : ponto(outro, quicou === 'rede' ? 'Na rede' : 'Fora da mesa');
+  if (quicou !== true || !prev) return;
+  if (bateu === 1 && golpe && T >= prev.t) rebater();
+  else if (bateu === 0 && T >= prev.t && !prev.tentou) {
+    prev.tentou = true;
+    if (Math.abs(robo.pos.x-bola.x) < .27) roboBate();
+  }
+}
+
+/* ================= cena ================= */
+const render = new THREE.WebGLRenderer({canvas:$('c'), antialias:true});
+render.setPixelRatio(Math.min(2,devicePixelRatio)); render.shadowMap.enabled = true;
+render.shadowMap.type = THREE.PCFSoftShadowMap; render.outputEncoding = THREE.sRGBEncoding;
+const cena = new THREE.Scene(); cena.background = new THREE.Color(0xa9dcf5);
+cena.fog = new THREE.Fog(0xa9dcf5, 9, 24);
+const camera = new THREE.PerspectiveCamera(48,1,.05,60);
+const cor = c => new THREE.Color(c).convertSRGBToLinear();
+const mat = (c, o={}) => new THREE.MeshStandardMaterial({color:cor(c), roughness:.75, ...o});
+function peca(geo, material, pai, x=0, y=0, z=0) {
+  const m = new THREE.Mesh(geo, typeof material === 'number' ? mat(material) : material);
+  m.position.set(x,y,z); m.castShadow = m.receiveShadow = true; pai.add(m); return m;
+}
+const caixa = (...a) => new THREE.BoxGeometry(...a), bolaG = (r,a=24,b=18) => new THREE.SphereGeometry(r,a,b), cil = (a,b,h,n=24) => new THREE.CylinderGeometry(a,b,h,n);
+
+cena.add(new THREE.HemisphereLight(0xeaf6ff, 0x5d8a4a, .5));
+const sol = new THREE.DirectionalLight(0xfff1d6, .85); sol.position.set(-2.5,6,2.5); sol.castShadow = true;
+sol.shadow.mapSize.set(2048,2048); Object.assign(sol.shadow.camera,{left:-4,right:4,top:4,bottom:-4,far:14}); sol.shadow.bias = -.0005;
+cena.add(sol);
+
+// parque: gramado, praça de pedra e árvores
+peca(cil(26,26,.1,48), 0x7cc65a, cena, 0,-.08,0);
+peca(cil(4.6,4.6,.06,48), 0xe6d3b0, cena, 0,-.03,0);
+peca(cil(4.75,4.75,.05,48), 0xc9b188, cena, 0,-.035,0);
+[[-5.5,-5,1.2],[-3.4,-7.4,1.5],[-1,-8.6,1.1],[1.6,-8.2,1.5],[4,-7,1.2],[6,-4.6,1.4],[-7,-1.6,1.3],[7.2,-1,1.2],[-8,-8,1.8],[8,-8.5,1.9]].forEach(([x,z,s],i) => {
+  const a = new THREE.Group(); a.position.set(x,0,z); a.scale.setScalar(s); a.rotation.y = i; cena.add(a);
+  peca(cil(.1,.15,.7,7), 0x8a5a3b, a, 0,.35,0);
+  const v = [0x3f9e5a,0x54b060,0x2f8a55][i%3];
+  [[.75,1,.95],[.58,.85,1.5],[.38,.7,2]].forEach(([r,h,y]) => { const m = peca(new THREE.ConeGeometry(r,h,8), mat(v,{flatShading:true}), a, 0,y,0); m.receiveShadow = false; });
+});
+
+// mesa
+const mesa = new THREE.Group(); cena.add(mesa);
+peca(caixa(LARG,.04,COMP), mat(0x1f5fbf,{roughness:.5}), mesa, 0,ALT-.02,0);
+const linha = (w,d,x,z) => { const m = peca(caixa(w,.002,d), 0xffffff, mesa, x,ALT+.001,z); m.castShadow = false; };
+linha(LARG,.02,0,COMP/2-.01); linha(LARG,.02,0,-COMP/2+.01); linha(.02,COMP,LARG/2-.01,0); linha(.02,COMP,-LARG/2+.01,0); linha(.006,COMP,0,0);
+for (const x of [-.6,.6]) for (const z of [-1.05,1.05]) peca(cil(.03,.025,ALT-.04,12), 0x2b3346, mesa, x,(ALT-.04)/2,z);
+peca(caixa(1.2,.05,.04), 0x2b3346, mesa, 0,ALT-.08,1.05); peca(caixa(1.2,.05,.04), 0x2b3346, mesa, 0,ALT-.08,-1.05);
+const rede = document.createElement('canvas'); rede.width = 256; rede.height = 32;
+{ const g = rede.getContext('2d'); g.strokeStyle = '#ffffffcc'; for (let i=0;i<=256;i+=8){g.beginPath();g.moveTo(i,0);g.lineTo(i,32);g.stroke();} for(let j=0;j<=32;j+=8){g.beginPath();g.moveTo(0,j);g.lineTo(256,j);g.stroke();} g.fillStyle='#fff'; g.fillRect(0,0,256,5); }
+const malhaRede = peca(new THREE.PlaneGeometry(LARG+.2,REDE), new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(rede), transparent:true, side:THREE.DoubleSide}), mesa, 0,ALT+REDE/2,0);
+malhaRede.castShadow = false;
+for (const s of [-1,1]) peca(cil(.012,.012,REDE+.03,10), 0x2b3346, mesa, s*(LARG/2+.1),ALT+REDE/2,0);
+
+// bola, sombra na mesa e aro que mostra a hora de bater
+const malhaBola = peca(bolaG(RB), mat(0xffa52e,{emissive:cor(0x8a3d00), emissiveIntensity:.35}), cena);
+const sombra = new THREE.Mesh(new THREE.CircleGeometry(RB*1.3,20), new THREE.MeshBasicMaterial({color:0, transparent:true, opacity:.4, depthWrite:false}));
+sombra.rotation.x = -Math.PI/2; cena.add(sombra);
+const aro = new THREE.Mesh(new THREE.TorusGeometry(1,.035,8,48), new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, depthTest:false}));
+aro.renderOrder = 5; cena.add(aro);
+const rastro = Array.from({length:10}, (_,i) => { const m = new THREE.Mesh(bolaG(RB*(1-i*.08),10,8), new THREE.MeshBasicMaterial({color:0xffd08a, transparent:true, opacity:.32-i*.03, depthWrite:false})); cena.add(m); return m; });
+let historia = [];
+
+// raquete no sistema do celular: a ponta do aparelho é a ponta da raquete (-z) e a tela é a face (+y)
+function novaRaquete(frente, verso) {
+  const g = new THREE.Group();
+  const lam = (c,y) => { const m = peca(cil(.115,.115,.008,36), mat(c,{roughness:.6}), g, 0,y,0); m.scale.z = 1.08; };
+  const mad = peca(cil(.118,.118,.012,36), 0xd9a066, g); mad.scale.z = 1.08;
+  lam(frente,.009); lam(verso,-.009);
+  peca(caixa(.045,.026,.15), 0xb9763f, g, 0,0,.18);
+  return g;
+}
+const raq = {g:novaRaquete(0xe23b3b,0x23262f), pos:new THREE.Vector3(.25,1,PLANO+.05), q:new THREE.Quaternion().setFromEuler(new THREE.Euler(1.05,0,-.25)), alvoQ:null, impulso:0};
+raq.alvoQ = raq.q.clone(); cena.add(raq.g);
+peca(bolaG(.048), 0xf2c39b, raq.g, 0,0,.2);
+raq.g.traverse(o => { if (o.isMesh) { o.material.transparent = true; o.material.opacity = .82; } });
+
+// o adversário
+const robo = {g:new THREE.Group(), pos:new THREE.Vector3(0,0,-PLANO-.28), impulso:0, humor:0, reage:0};
+{
+  const g = robo.g, creme = 0xfff3df, coral = 0xff7a59, escuro = 0x27304a;
+  cena.add(g);
+  peca(cil(.2,.27,.42), creme, g, 0,.86,0);
+  peca(bolaG(.2), creme, g, 0,1.07,0).scale.y = .55;
+  peca(cil(.275,.2,.1), coral, g, 0,.62,0);
+  const base = peca(new THREE.ConeGeometry(.17,.3,24), escuro, g, 0,.42,0); base.rotation.x = Math.PI;
+  peca(bolaG(.05), new THREE.MeshBasicMaterial({color:0x8ff0ff}), g, 0,.27,0);
+  peca(cil(.06,.06,.012), coral, g, 0,.95,.225).rotation.x = Math.PI/2;
+  const c = robo.cabeca = new THREE.Group(); c.position.y = 1.36; g.add(c);
+  peca(bolaG(.22), creme, c).scale.set(1.12,.88,.95);
+  peca(bolaG(.19), mat(escuro,{roughness:.3}), c, 0,0,.06).scale.set(1.02,.72,.85);
+  const luz = new THREE.MeshBasicMaterial({color:0x8ff0ff});
+  robo.olhos = [-.075,.075].map(x => peca(bolaG(.034,16,12), luz, c, x,.02,.205));
+  robo.boca = peca(new THREE.TorusGeometry(.045,.009,8,20,Math.PI), luz, c, 0,-.045,.205); 
+  peca(cil(.01,.01,.12,8), escuro, c, 0,.24,0); robo.antena = peca(bolaG(.032), coral, c, 0,.32,0);
+  for (const s of [-1,1]) { const o = peca(cil(.06,.06,.05), coral, c, s*.245,0,0); o.rotation.z = Math.PI/2; }
+  robo.raq = novaRaquete(0x2f7de0,0x23262f); g.add(robo.raq); peca(bolaG(.055), coral, robo.raq, 0,0,.2);
+  robo.mao = peca(bolaG(.06), coral, g, .34,.92,.12);
+}
+
+function ajustar() {
+  const w = innerWidth, h = innerHeight;
+  render.setSize(w,h,false); camera.aspect = w/h;
+  camera.fov = w/h < 1.2 ? 66 : 48; camera.updateProjectionMatrix();
+}
+addEventListener('resize', ajustar); ajustar();
+
+const v3 = new THREE.Vector3(), alvoCam = new THREE.Vector3(), eul = new THREE.Euler(), qMouse = new THREE.Quaternion();
+function desenhar(dt) {
+  const k = v => 1-Math.exp(-dt*v);
+  // você: a raquete vai sozinha até a bola; a inclinação é a do celular
+  const minha = estado === 'jogo' && bateu === 1 && prev;
+  // espera ao lado do ponto de batida, para não tampar a bola, e entra nele no golpe
+  const lado = minha && !golpe ? .2 : .02;
+  v3.set(minha ? prev.x+lado : .3, minha ? limita(prev.y,.86,1.4)-lado*.35 : .98, PLANO+.05);
+  raq.pos.lerp(v3, k(minha ? (golpe ? 22 : 9) : 5));
+  raq.impulso *= Math.exp(-dt*7);
+  raq.g.position.copy(raq.pos); raq.g.position.z -= raq.impulso*.25;
+  if (modo === 'mouse') { qMouse.setFromEuler(eul.set(1.05-raq.impulso*.9, raq.impulso*.9, -.25)); raq.alvoQ.copy(qMouse); }
+  raq.q.slerp(raq.alvoQ, k(28)); raq.g.quaternion.copy(raq.q);
+
+  // robô: corre até onde a bola vai chegar
+  const n = NIVEIS[+$('nivel').value], dele = estado === 'jogo' && bateu === 0 && prev;
+  const x = dele && T > desdeGolpe()+.12 ? prev.x : estado === 'jogo' ? 0 : 0;
+  robo.pos.x += limita(x-robo.pos.x, -n.vel*dt*(dele ? 1 : .6), n.vel*dt*(dele ? 1 : .6));
+  robo.impulso *= Math.exp(-dt*6);
+  const g = robo.g; g.position.set(robo.pos.x-.24, .06+Math.sin(T*2.4)*.03 + (robo.humor > 0 ? Math.abs(Math.sin(T*9))*.14 : 0), robo.pos.z);
+  g.rotation.z = limita((x-robo.pos.x)*-.35,-.2,.2);
+  robo.raq.position.set(.24, dele ? limita(prev.y,.85,1.35)-.06 : .98, .26+robo.impulso*.2);
+  robo.raq.rotation.set(1.15+robo.impulso*.9, robo.impulso*-.5, .25);
+  const olha = bola || raq.pos;
+  robo.cabeca.rotation.y += (limita((olha.x-robo.pos.x)*.6,-.6,.6)-robo.cabeca.rotation.y)*k(8);
+  robo.cabeca.rotation.x += ((robo.humor < 0 ? .35 : 0)-robo.cabeca.rotation.x)*k(6);
+  robo.boca.rotation.z = robo.humor < 0 ? 0 : Math.PI;
+  const pisca = T%3.7 < .12 ? .15 : 1; robo.olhos.forEach(o => o.scale.y = pisca);
+
+  // bola
+  malhaBola.visible = !!bola; sombra.visible = false; aro.visible = false;
+  if (bola) {
+    malhaBola.position.set(bola.x,bola.y,bola.z);
+    const sobre = Math.abs(bola.x) < LARG/2 && Math.abs(bola.z) < COMP/2 && bola.y > ALT;
+    sombra.visible = bola.y > .02; sombra.position.set(bola.x,(sobre ? ALT : .005)+.004,bola.z);
+    if (minha) {
+      const f = prev.t-T;
+      if (f > -.1 && f < .75) {
+        aro.visible = true; aro.position.set(prev.x,prev.y,PLANO); aro.scale.setScalar(.05+Math.max(0,f)*.42);
+        aro.material.color.set(f < .2 ? 0x7dff6a : 0xffffff); aro.material.opacity = limita(1.15-f*1.2,0,.95);
+      }
+    }
+  }
+  if (estado === 'jogo' && bola) { historia.unshift([bola.x,bola.y,bola.z]); historia.length = Math.min(historia.length,20); } else historia = [];
+  rastro.forEach((m,i) => { const p = historia[i*2+1]; m.visible = !!p; if (p) m.position.set(...p); });
+
+  const px = modo ? raq.pos.x*.35 : Math.sin(T*.25)*1.2;
+  camera.position.lerp(v3.set(px,1.78,modo ? 3.3 : 3.7), camera.position.lengthSq() ? k(4) : 1);
+  camera.lookAt(alvoCam.set(px*.4,.86,-.35));
+  render.render(cena,camera);
+}
+let inicioGolpe = 0; const desdeGolpe = () => inicioGolpe;
+
+/* ================= som ================= */
+let audio = null;
+function ligarSom() { try { audio = audio || new (window.AudioContext||window.webkitAudioContext)(); audio.resume(); } catch {} }
+addEventListener('pointerdown', ligarSom); addEventListener('keydown', ligarSom);
+function som(f, dur, vol, em = 0) {
+  if (!audio || audio.state !== 'running') return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime+em;
+  o.frequency.setValueAtTime(f*1.6,t); o.frequency.exponentialRampToValueAtTime(f,t+.02); o.type = 'triangle';
+  g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t+dur);
+}
+const bipe = fs => fs.forEach((f,i) => som(f,.18,.15,i*.12));
+function toc(f, quem) { inicioGolpe = T; som(quem === 0 ? 760 : 640, .07, .2+f*.3); if (quem === 0) enviar({t:'toc', f}); }
+
+/* ================= tela ================= */
+let relAviso;
+function aviso(h, ms) { $('msg').innerHTML = h; $('msg').classList.add('on'); clearTimeout(relAviso); if (ms) relAviso = setTimeout(() => $('msg').classList.remove('on'), ms); }
+function hud() {
+  $('pEu').textContent = placar[0]; $('pIa').textContent = placar[1];
+  $('nEu').className = sacador === 0 ? 'saca' : ''; $('nIa').className = sacador === 1 ? 'saca' : '';
+}
+for (const [id,padrao] of [['sens',100],['nivel',0]]) {
+  try { $(id).value = localStorage.getItem('tenis-'+id) ?? padrao; } catch {}
+  const mostra = () => $('vSens').textContent = $('sens').value + '%';
+  $(id).addEventListener('input', () => { mostra(); try { localStorage.setItem('tenis-'+id,$(id).value); } catch {} }); mostra();
+}
+$('denovo').onclick = recomecar;
+function entrar(m) { if (modo === m) return; const novo = !modo; modo = m; $('qr').style.display = 'none'; if (novo) recomecar(); }
+$('mouse').onclick = () => entrar('mouse');
+$('c').addEventListener('pointerdown', () => { if (modo === 'mouse') balancou(sorte(430,650),1,0); });
+addEventListener('keydown', e => { if (e.code === 'Space' && modo === 'mouse' && !e.repeat) { e.preventDefault(); balancou(sorte(430,650),1,0); } });
+
+/* ================= celular ================= */
+let con = null, visto = 0, atraso = 0, ultimoEstado = '';
+const enviar = m => con?.open && con.send(m);
+function receber(m) {
+  visto = Date.now(); if (modo !== 'celular') entrar('celular');
+  if (m.t === 'r') raq.alvoQ.set(m.q[1],m.q[3],-m.q[2],m.q[0]);      // eixos do celular → eixos da cena
+  else if (m.t === 'golpe') balancou(m.v, m.lado, atraso/1000);
+  else if (m.t === 'pico') { if (golpe) golpe.v = Math.max(golpe.v,m.v); }
+  else if (m.t === 'vivo') { atraso = m.atraso; enviar({t:'eco', p:m.p}); $('diag').textContent = 'Celular: ' + m.texto; }
+  else if (m.t === 'denovo' && estado === 'fim') recomecar();
+}
+function desligar() { if (modo !== 'celular') return; modo = null; $('qr').style.display = 'flex'; }
+setInterval(() => { if (modo === 'celular' && Date.now()-visto > 5000) desligar(); }, 1000);
+function avisarCelular() {
+  const m = {t:'estado', placar, estado, saque:estado === 'saque' && sacador === 0};
+  const k = JSON.stringify(m) + !!con?.open;
+  if (k !== ultimoEstado) { ultimoEstado = k; enviar(m); }
+}
+function abrirSala() {
+  const peer = new Peer('tenis-' + Math.random().toString(36).slice(2,10));
+  peer.on('open', id => {
+    const url = new URL('controle.html?sala=' + id, location.href).href;
+    $('qrTitulo').textContent = 'Leia o código com o celular'; $('codigo').innerHTML = '';
+    new QRCode($('codigo'), {text:url, width:180, height:180});
+    $('link').textContent = url; $('link').href = url;
+  });
+  peer.on('connection', c => {
+    con?.close(); con = c;
+    c.on('data', m => { if (con === c) receber(m); });
+    c.on('close', () => { if (con === c) desligar(); });
+  });
+  peer.on('disconnected', () => peer.reconnect());
+  peer.on('error', e => { if (!modo) $('qrTitulo').textContent = 'Falha na conexão (' + e.type + '). Recarregue a página.'; });
+}
+
+let antes = performance.now(), sobra = 0;
+function laco(agora) {
+  const dt = Math.min(.1,(agora-antes)/1000); antes = agora;
+  if (modo) for (sobra += dt; sobra >= 1/240; sobra -= 1/240) avancar(1/240); else T += dt;
+  desenhar(dt); avisarCelular();
+  requestAnimationFrame(laco);
+}
+bola = {x:0, y:1, z:1.5, vx:0, vy:0, vz:0, depois:null}; hud();
+requestAnimationFrame(laco); abrirSala();
+</script>
+</body>
+</html>
