@@ -17,6 +17,7 @@
   #segure.off{opacity:.35}
   #opcoes{display:flex;gap:10px}
   #opcoes button{flex:1;background:#222b40;font-size:14px}
+  #diag{color:#93a0bd;font-size:12px}
   [hidden]{display:none!important}
 </style>
 </head>
@@ -26,6 +27,7 @@
   <button id="ativar" disabled>Ativar sensor de movimento</button>
   <button id="segure" hidden></button>
   <button id="denovo" hidden>Jogar de novo</button>
+  <p id="diag"></p>
   <div id="opcoes"><button id="mao"></button><button id="refazer" hidden>Refazer teste</button></div>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
@@ -37,12 +39,22 @@ let con = null, podeJogar = false, canhoto = false;
 let fase = 'calibrar';                     // calibrar | mirar | armado | recuo | espera (até soltar o dedo)
 let q = null, qAntes = null, q0 = null;    // orientação agora, na leitura anterior e com a bola marcada
 let costas = null;                         // eixo horizontal do movimento "para trás"
+let dedo = null, leituras = 0;
 let hist = [], miraHist = [], miraAcum = 0, giroSuave = 0, tAntes = 0, ultimoEnvio = 0;
 try { canhoto = localStorage.getItem('canhoto') === '1'; } catch {}
 
 const enviar = m => con?.open && con.send(m);
 setInterval(() => enviar({t:'vivo'}), 1000);
 addEventListener('pagehide', () => con?.close());
+
+// Linha de diagnóstico, também mostrada no computador
+let erro = '';
+addEventListener('error', e => erro = e.message);
+addEventListener('unhandledrejection', e => erro = String(e.reason?.message || e.reason));
+setInterval(() => {
+  const t = `v3 · sensor ${leituras}/s · ${fase}${q0 ? ' (segurando ' + Math.round(balanco().graus) + '°)' : ''}${erro ? ' · erro: ' + erro : ''}`;
+  leituras = 0; $('diag').textContent = t; enviar({t:'diag', texto:t});
+}, 1000);
 
 /* ---------- conexão ---------- */
 const sala = new URLSearchParams(location.search).get('sala');
@@ -108,7 +120,8 @@ function leitura(e) {
   qAntes = q; q = lerOrientacao(e);
   if (!qAntes) { tAntes = agora; return; }
   const dt = Math.max(.004, Math.min(.1,(agora-tAntes)/1000)); tAntes = agora;
-  if (fase === 'mirar') mirar(agora, dt);
+  leituras++;
+  if (!q0 && (fase === 'mirar' || fase === 'calibrar')) mirar(agora, dt);
   else if (q0 && fase !== 'espera') balancar(agora);
 }
 
@@ -129,6 +142,7 @@ function balancar(agora) {
   const b = balanco();
   if (fase === 'calibrar') {
     if (b.graus > 35) { costas = b.eixo; navigator.vibrate?.(60); irPara('espera', 'Pronto, entendi o teu lado!'); }
+    if (agora-ultimoEnvio > 25) { enviar({t:'balanco', a:b.graus*GRAU}); ultimoEnvio = agora; }
     return;
   }
   // confere o lado de novo a cada recuo, para aceitar pequenas mudanças de posição
@@ -165,7 +179,7 @@ botao.addEventListener('contextmenu', e => e.preventDefault());
 botao.addEventListener('pointerdown', e => {
   if (!q || q0 || (fase !== 'calibrar' && !(fase === 'mirar' && podeJogar))) return;
   botao.setPointerCapture(e.pointerId);
-  q0 = q; hist = [];
+  dedo = e.pointerId; q0 = q; hist = [];
   if (fase === 'calibrar') { aviso = 'Isso, agora leve o celular para trás.'; desenhar(); return; }
   // desfaz o tremor que o próprio toque causou na mira
   enviar({t:'mira', d:miraAcum - miraHist.reduce((s,m) => s+m[1],0)});
@@ -173,8 +187,8 @@ botao.addEventListener('pointerdown', e => {
   enviar({t:'balanco', a:0});
   irPara('armado');
 });
-function soltar() {
-  if (!q0) return;
+function soltar(e) {
+  if (!q0 || e.pointerId !== dedo) return;
   q0 = null; giroSuave = 0; miraHist = []; miraAcum = 0;
   enviar({t:'solta'});
   if (fase === 'calibrar') irPara('calibrar', 'Foi pouco. Segure e leve o celular mais para trás.');
@@ -201,13 +215,15 @@ $('ativar').onclick = async () => {
   addEventListener('deviceorientation', leitura);
   navigator.wakeLock?.request('screen').catch(() => {});
   // tela cheia e em pé: balançar o celular não pode girar a página
-  try { await document.documentElement.requestFullscreen?.(); await screen.orientation?.lock?.('portrait'); } catch {}
+  // (sem esperar a resposta: alguns navegadores nunca respondem)
+  (async () => { try { await document.documentElement.requestFullscreen?.(); await screen.orientation?.lock?.('portrait'); } catch {} })();
   $('ativar').hidden = true;
+  setTimeout(() => { if (!q) addEventListener('deviceorientationabsolute', leitura); }, 700);
   setTimeout(() => {
     if (!q) { $('dica').textContent = 'Nenhum dado do sensor neste aparelho.'; $('ativar').hidden = false; return; }
     $('segure').hidden = $('refazer').hidden = false;
     desenhar();
-  }, 1000);
+  }, 1500);
 };
 desenhar();
 </script>

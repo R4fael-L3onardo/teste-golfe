@@ -38,7 +38,7 @@
   <div id="msg" role="status"></div>
   <button id="mapa">Ver mapa</button>
   <div id="cred">Modelos 3D: Kenney (CC0)</div>
-  <div id="painel"><span id="ultima">Última tacada: ainda nenhuma</span>
+  <div id="painel"><span id="diag">Celular: sem sinal ainda</span><span id="ultima">Última tacada: ainda nenhuma</span>
     <label>Força da tacada <span id="vSens"></span><br><input id="sens" type="range" min="50" max="200" step="5" value="100"></label></div>
   <button id="denovo">Jogar de novo</button>
   <div id="qr">
@@ -319,6 +319,7 @@ function receber(m) {
   else if (m.t === 'balanco' && pode()) { if (balanco === null) balancoVis = 0; balanco = m.a; }
   else if (m.t === 'solta') balanco = null;
   else if (m.t === 'mao') empunhar(m.canhoto);
+  else if (m.t === 'diag') $('diag').textContent = 'Celular: ' + m.texto;
   else if (m.t === 'tacada') {
     balanco = null;
     if (!pode()) return;
