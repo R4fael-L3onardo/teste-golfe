@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Controle do minigolfe</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0e1320;color:#eef2ff;font:16px/1.4 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;gap:12px;padding:16px;text-align:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:none}
+  button{font:inherit;font-weight:700;border:0;border-radius:18px;padding:16px}
+  #estado{color:#93a0bd}
+  #tac{font-size:22px;font-weight:800}
+  #ativar,#denovo{background:#c6f36b;color:#17210a}
+  #segure{flex:1;background:#f29468;color:#2a1206;font-size:22px}
+  #segure.on{background:#c6f36b}
+  #segure:disabled{opacity:.35}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+  <p id="estado">Conectando ao computador…</p>
+  <p id="tac">Tacadas: 0</p>
+  <p id="dica">Segure o celular firme e tenha espaço em volta.</p>
+  <button id="ativar" disabled>Ativar sensor de movimento</button>
+  <button id="segure" hidden disabled>Segure aqui, balance e solte</button>
+  <button id="denovo" hidden>Jogar de novo</button>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let con = null, segurando = false, pico = 0, ultimoAlfa = null, acumulado = 0, ultimoEnvio = 0;
+let g = null, g0 = null, eixo = null, angulo = 0, sensor = false;
+const enviar = m => con?.open && con.send(m);
+
+setInterval(() => enviar({t:'vivo'}), 1000);
+addEventListener('pagehide', () => con?.close());
+
+const sala = new URLSearchParams(location.search).get('sala');
+if (!sala) $('estado').textContent = 'Abra este controle pelo QR code da tela do computador.';
+else {
+  const peer = new Peer();
+  peer.on('open', () => {
+    con = peer.connect(sala, {reliable:true});
+    con.on('open', () => { $('estado').textContent = '● Conectado ao computador'; $('ativar').disabled = false; });
+    con.on('data', m => {
+      if (m.t !== 'estado') return;
+      $('tac').textContent = `Tacadas: ${m.tacadas}`;
+      $('segure').disabled = !m.pode;
+      $('denovo').hidden = !m.fim;
+    });
+    con.on('close', () => { $('estado').textContent = 'Conexão perdida. Leia o QR code de novo.'; $('segure').disabled = true; });
+  });
+  peer.on('error', e => $('estado').textContent = 'Não conectou (' + e.type + '). Leia o QR code de novo.');
+}
+
+function orientacao(e) {
+  if (e.alpha === null) return;
+  if (ultimoAlfa !== null && !segurando) {
+    const d = ((e.alpha - ultimoAlfa + 540) % 360) - 180;
+    if (Math.abs(d) < 30) acumulado -= d;   // saltos grandes são ruído do sensor
+  }
+  ultimoAlfa = e.alpha;
+  if (Math.abs(acumulado) > .3 && Date.now() - ultimoEnvio > 40) {
+    enviar({t:'mira', d:acumulado}); acumulado = 0; ultimoEnvio = Date.now();
+  }
+}
+
+// ângulo do balanço: quanto a gravidade "girou" desde que o botão foi apertado
+function medirBalanco() {
+  if (!g0 || !g) return;
+  const c = [g0[1]*g[2]-g0[2]*g[1], g0[2]*g[0]-g0[0]*g[2], g0[0]*g[1]-g0[1]*g[0]];
+  const n = Math.hypot(...c), a = Math.atan2(n, g0[0]*g[0]+g0[1]*g[1]+g0[2]*g[2]);
+  if (!eixo && a > .18) eixo = c.map(v => v/n);      // o primeiro movimento é o recuo
+  const sinal = eixo && c[0]*eixo[0]+c[1]*eixo[1]+c[2]*eixo[2] < 0 ? -1 : 1;
+  angulo = Math.max(-1.2, Math.min(1.4, sinal*a));
+}
+
+function movimento(e) {
+  const r = e.rotationRate, a = e.accelerationIncludingGravity;
+  if (!r || r.alpha === null) return;
+  sensor = true;
+  if (a && a.x !== null) g = g ? [g[0]*.7+a.x*.3, g[1]*.7+a.y*.3, g[2]*.7+a.z*.3] : [a.x,a.y,a.z];
+  if (!segurando) return;
+  pico = Math.max(pico, Math.hypot(r.alpha, r.beta, r.gamma));
+  medirBalanco();
+  if (Date.now() - ultimoEnvio > 40) { enviar({t:'balanco', a:angulo, pico}); ultimoEnvio = Date.now(); }
+}
+
+$('ativar').onclick = async () => {
+  try {
+    for (const Ev of [window.DeviceMotionEvent, window.DeviceOrientationEvent])
+      if (Ev?.requestPermission && await Ev.requestPermission() !== 'granted') throw new Error('negado');
+  } catch {
+    $('dica').textContent = 'O acesso ao sensor foi negado. Recarregue e permita.'; return;
+  }
+  addEventListener('devicemotion', movimento);
+  addEventListener('deviceorientation', orientacao);
+  navigator.wakeLock?.request('screen').catch(() => {});
+  $('ativar').hidden = true;
+  setTimeout(() => {
+    if (!sensor) { $('dica').textContent = 'Nenhum dado do sensor neste aparelho.'; $('ativar').hidden = false; return; }
+    $('segure').hidden = false;
+    $('dica').textContent = 'Gire o celular para mirar. Depois segure o botão e faça a tacada.';
+  }, 1000);
+};
+
+const botao = $('segure');
+botao.addEventListener('contextmenu', e => e.preventDefault());
+botao.addEventListener('pointerdown', e => {
+  botao.setPointerCapture(e.pointerId);
+  segurando = true; pico = 0; angulo = 0; eixo = null; g0 = g && [...g];
+  botao.classList.add('on');
+});
+function soltar() {
+  if (!segurando) return;
+  segurando = false; botao.classList.remove('on');
+  enviar({t:'tacada', pico});
+  navigator.vibrate?.(40);
+}
+botao.addEventListener('pointerup', soltar);
+botao.addEventListener('pointercancel', soltar);
+$('denovo').onclick = () => enviar({t:'denovo'});
+</script>
+</body>
+</html>

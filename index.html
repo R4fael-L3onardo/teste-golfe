@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minigolfe pelo celular</title>
+<style>
+  :root{--bg:#0e1320;--card:#171e30;--ink:#eef2ff;--mut:#93a0bd;--acc:#c6f36b}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,sans-serif;height:100vh;display:flex;gap:16px;padding:16px;overflow:hidden;user-select:none;-webkit-user-select:none}
+  button{font:inherit;cursor:pointer}
+  @media (max-width:720px){body{flex-direction:column;height:auto;min-height:100vh;overflow:auto;gap:12px;padding:10px}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+  #tela{flex:1;position:relative;border-radius:18px;overflow:hidden;background:linear-gradient(#8fd3ff,#e3f6ff);min-height:380px;min-width:0}
+  @media (max-width:720px){#tela{flex:none;height:54vh}}
+  #c{position:absolute;inset:0}
+  #c canvas{display:block}
+  .hud{position:absolute;top:12px;left:14px;right:14px;display:flex;justify-content:space-between;font-weight:600}
+  .hud span{color:#eef2ff;background:#0e1320cc;padding:6px 12px;border-radius:99px}
+  #msg{position:absolute;left:50%;top:45%;transform:translate(-50%,-50%) scale(.8);opacity:0;pointer-events:none;background:var(--acc);color:#17210a;font-size:22px;font-weight:800;padding:12px 24px;border-radius:14px;text-align:center;white-space:nowrap;transition:.25s}
+  #msg.on{opacity:1;transform:translate(-50%,-50%) scale(1)}
+  #qr{position:absolute;inset:0;background:#0e1320e8;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:20px}
+  #qr svg{width:150px;height:150px;background:#fff;padding:10px;border-radius:12px}
+  #qr small{color:var(--mut)}
+  #cred{position:absolute;right:10px;bottom:6px;font-size:11px;color:#24533a}
+  #mapa{position:absolute;right:14px;top:56px;background:#0e1320cc;color:#eef2ff;border:0;border-radius:99px;padding:6px 14px;font-weight:600}
+  #ligar,#denovo{background:var(--acc);color:#17210a;border:0;border-radius:99px;padding:10px 20px;font-weight:700}
+  #denovo{display:none;position:absolute;bottom:14px;left:50%;transform:translateX(-50%)}
+</style>
+<main id="tela">
+  <div id="c"></div>
+  <div class="hud"><span id="buraco">Fase 1 · Moinho</span><span id="tac">Tacadas: 0</span></div>
+  <div id="msg" role="status"></div>
+  <button id="mapa">Ver mapa</button>
+  <div id="cred">Modelos 3D: Kenney (CC0)</div>
+  <div id="painel"><span id="ultima">Última tacada: ainda nenhuma</span>
+    <label>Força da tacada <span id="vSens"></span><br><input id="sens" type="range" min="50" max="200" step="5" value="100"></label></div>
+  <button id="denovo">Jogar de novo</button>
+  <div id="qr">
+    <strong id="qrTitulo">Carregando o campo…</strong>
+    <div id="codigo"></div>
+    <a id="link" target="_blank"></a>
+    <small>Aponte a câmera do celular para o código.</small>
+  </div>
+</main>
+
+<style>
+  #painel{position:absolute;left:12px;bottom:10px;background:#0e1320cc;color:#eef2ff;border-radius:14px;padding:8px 12px;font-size:13px;display:flex;flex-direction:column;gap:4px}
+  #painel input{width:170px;accent-color:#c6f36b}
+  #link{color:#c6f36b;font-size:12px;word-break:break-all;max-width:340px}
+  #codigo{background:#fff;padding:12px;border-radius:12px;min-width:204px;min-height:204px}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+
+// Fase montada com peças 1x1 do Minigolf Kit: [modelo, x, z, giro em graus]
+const PECAS = [
+  ['end',0,0,0], ['obstacle-block',0,-1,0], ['corner',0,-2,180], ['windmill',1,-2,90],
+  ['straight',2,-2,90], ['corner',3,-2,0], ['straight',3,-3,0], ['hole-round',3,-4,180]
+];
+const INICIO = [.22,.1], FURO = [3,-4], CAMINHO = [[.22,-.7],[.22,-1.4],[.1,-2],[1,-2],[3,-2],[3,-4]];
+const PISO = .063, R = .052;
+
+let total = 0, tacadas = 0, mira = 0, ligado = false, afundando = 0, fim = false, golpe = 1;
+const bola = { x:0, z:0, vx:0, vz:0 };
+const paredes = [];
+
+let cena, camera, render, malhaBola, taco, pas, moinho, pontos = [];
+let verMapa = false, intro = 0, giroCam = null;
+const geralPos = new THREE.Vector3(), geralAlvo = new THREE.Vector3(1.5,0,-2);
+const camPos = new THREE.Vector3(), camAlvo = new THREE.Vector3();
+const temWebGL = typeof THREE !== 'undefined' && !!THREE.GLTFLoader;
+
+// Corta a peça na altura das paredes e guarda os segmentos para a colisão
+function extrairParedes(obj) {
+  obj.updateMatrixWorld(true);
+  const H = .1, v = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  obj.traverse(o => {
+    if (!o.isMesh || o.name === 'blades') return;
+    const g = o.geometry, pos = g.attributes.position, idx = g.index;
+    for (let t=0; t<idx.count; t+=3) {
+      v.forEach((p,i) => p.fromBufferAttribute(pos, idx.getX(t+i)).applyMatrix4(o.matrixWorld));
+      const c = [];
+      for (let i=0;i<3;i++) {
+        const p = v[i], q = v[(i+1)%3];
+        if ((p.y-H)*(q.y-H) < 0) { const f = (H-p.y)/(q.y-p.y); c.push(p.x+(q.x-p.x)*f, p.z+(q.z-p.z)*f); }
+      }
+      if (c.length === 4) paredes.push(c);
+    }
+  });
+}
+
+const sombra = o => o.traverse(m => { if (m.isMesh) m.castShadow = m.receiveShadow = true; });
+
+function liso(geo,cor,x,y,z) {
+  const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({color:new THREE.Color(cor).convertSRGBToLinear()}));
+  m.position.set(x,y,z); m.castShadow = m.receiveShadow = true; cena.add(m); return m;
+}
+
+function arvore(x,z,e) {
+  liso(new THREE.CylinderGeometry(.06*e,.08*e,.25*e,6), 0x9a6b43, x, .12*e-.12, z);
+  liso(new THREE.ConeGeometry(.32*e,.55*e,7), 0x2f9e5b, x, .5*e-.12, z);
+  liso(new THREE.ConeGeometry(.24*e,.42*e,7), 0x3bb56a, x, .76*e-.12, z);
+}
+
+async function montarCena() {
+  cena = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(32,1,.1,100);
+  render = new THREE.WebGLRenderer({antialias:true, alpha:true});
+  render.setPixelRatio(Math.min(devicePixelRatio,2));
+  render.outputEncoding = THREE.sRGBEncoding;
+  render.shadowMap.enabled = true;
+  render.shadowMap.type = THREE.PCFSoftShadowMap;
+  $('c').appendChild(render.domElement);
+  cena.add(new THREE.HemisphereLight(0xffffff,0x4f6f4f,.62));
+  const sol = new THREE.DirectionalLight(0xfff1d6,.55);
+  sol.position.set(-3,9,3); sol.target.position.set(1.5,0,-2); sol.castShadow = true;
+  sol.shadow.mapSize.set(2048,2048); sol.shadow.bias = -.0008;
+  Object.assign(sol.shadow.camera,{left:-5,right:5,top:5,bottom:-5});
+  cena.add(sol, sol.target);
+
+  liso(new THREE.CylinderGeometry(6.5,6.1,.3,64), 0x8fce6a, 1.5, -.27, -2);
+  [[-1.3,-3.4,1.3],[-.9,-4.3,1],[.3,-3.6,.8],[1.4,-4.6,1.1],[4.3,-1.4,.9],[4.5,-.4,1.2],[1.7,-.3,.8],[2.5,.3,1],[-1.4,-.9,.9],[-2.6,-2.2,1.4],[-2,-5.4,1.5],[.6,-6,1.3],[2.6,-6.3,1.6],[4.9,-5,1.4],[5.9,-2.6,1.6],[5.5,.9,1.3],[3.4,1.8,1.4],[.2,2,1.2],[-2.4,.8,1.5]]
+    .forEach(a => arvore(...a));
+  [[1.1,-3.2],[1.8,-1],[4.2,-3],[-.9,-2.9],[2.2,-3.7]].forEach(([x,z],i) => {
+    const p = liso(new THREE.IcosahedronGeometry(.1+i%2*.05,0), 0xb9c2c9, x, -.07, z); p.scale.y = .7;
+  });
+
+  const loader = new THREE.GLTFLoader(), nomes = [...new Set(PECAS.map(p => p[0]).concat('flag-red','ball-blue','club-red'))];
+  const modelos = {};
+  await Promise.all(nomes.map(async n => { modelos[n] = (await loader.loadAsync(`models/${n}.glb`)).scene; }));
+
+  for (const [n,x,z,giro] of PECAS) {
+    const p = modelos[n].clone(); p.position.set(x,0,z); p.rotation.y = giro*Math.PI/180;
+    sombra(p); cena.add(p); extrairParedes(p);
+    if (n === 'windmill') {
+      pas = p.getObjectByName('blades');
+      moinho = p;
+      p.traverse(m => { if (m.isMesh) { m.material = m.material.clone(); m.material.transparent = true; } });
+    }
+  }
+  const bandeira = modelos['flag-red']; bandeira.position.set(FURO[0],PISO,FURO[1]); sombra(bandeira); cena.add(bandeira);
+  malhaBola = new THREE.Group();
+  const b = modelos['ball-blue']; b.scale.setScalar(R/.035); sombra(b); malhaBola.add(b); cena.add(malhaBola);
+  taco = new THREE.Group();
+  const eixo = new THREE.Group(), c = modelos['club-red'];
+  c.scale.setScalar(.6); c.position.y = .769*.6; sombra(c);
+  eixo.add(c); taco.add(eixo); cena.add(taco);
+  for (let i=0;i<8;i++) {
+    const p = new THREE.Mesh(new THREE.SphereGeometry(.022,8,6), new THREE.MeshBasicMaterial({color:0xffffff}));
+    cena.add(p); pontos.push(p);
+  }
+}
+
+// Calcula a visão do mapa: afasta até a pista inteira caber na tela
+function ajustar() {
+  const w = $('c').clientWidth, h = $('c').clientHeight;
+  if (!w || !h) return;
+  render.setSize(w,h);
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+  const teste = new THREE.PerspectiveCamera(32,w/h,.1,100), dir = new THREE.Vector3(-.3,1,.78).normalize();
+  const cantos = [];
+  for (const x of [-.55,3.55]) for (const z of [-4.55,.55]) for (const y of [0,.2]) cantos.push(new THREE.Vector3(x,y,z));
+  cantos.push(new THREE.Vector3(1,1.55,-2), new THREE.Vector3(3,1.1,-4));
+  for (let d=6; d<60; d+=.25) {
+    teste.position.copy(dir).multiplyScalar(d).add(geralAlvo);
+    teste.lookAt(geralAlvo); teste.updateMatrixWorld();
+    if (cantos.every(c => { const p = c.clone().project(teste); return Math.abs(p.x) < .98 && p.y < .8 && p.y > -.93; })) break;
+  }
+  geralPos.copy(teste.position);
+}
+
+// Câmera atrás do taco; com "Ver mapa" (ou na abertura) mostra a pista toda
+function moverCamera(dt) {
+  const geral = verMapa || intro > 0 || !ligado || fim;
+  if (ligado && intro > 0) intro -= dt;
+  if (giroCam === null) giroCam = mira;
+  giroCam += Math.atan2(Math.sin(mira-giroCam), Math.cos(mira-giroCam)) * Math.min(1,dt*6);
+  const fx = Math.sin(giroCam), fz = -Math.cos(giroCam);
+  const pos = geral ? geralPos : new THREE.Vector3(bola.x - fx*1.65 + fz*.22, 1.28, bola.z - fz*1.65 - fx*.22);
+  const alvo = geral ? geralAlvo : new THREE.Vector3(bola.x + fx*.8 + fz*.22, 0, bola.z + fz*.8 - fx*.22);
+  if (!camPos.lengthSq()) { camPos.copy(pos); camAlvo.copy(alvo); }
+  const k = Math.min(1,dt*5);
+  camPos.lerp(pos,k); camAlvo.lerp(alvo,k);
+  camera.position.copy(camPos); camera.lookAt(camAlvo);
+  camera.fov += ((geral ? 32 : 55) - camera.fov)*k;
+  camera.updateProjectionMatrix();
+
+  // moinho fica transparente quando tapa a visão da bola
+  if (moinho) {
+    const m = moinho.position;
+    const tapa = !geral && distSeg(m.x,m.z,[camPos.x,camPos.z,bola.x,bola.z]).d < .75;
+    moinho.traverse(o => { if (!o.isMesh) return; o.material.opacity += ((tapa ? .07 : 1) - o.material.opacity)*k; o.material.depthWrite = o.material.opacity > .9; });
+  }
+}
+
+// Mira inicial: o ponto mais distante do caminho que a bola enxerga sem bater
+function livre(ax,az,bx,bz) {
+  for (let i=1;i<60;i++) {
+    const x = ax+(bx-ax)*i/60, z = az+(bz-az)*i/60;
+    if (paredes.some(s => distSeg(x,z,s).d < R*1.6)) return false;
+  }
+  return true;
+}
+function mirarNoCaminho() {
+  const alvo = [...CAMINHO].reverse().find(p => Math.hypot(p[0]-bola.x,p[1]-bola.z) > .25 && livre(bola.x,bola.z,...p));
+  if (alvo) mira = Math.atan2(alvo[0]-bola.x, -(alvo[1]-bola.z));
+}
+
+function carregar() {
+  Object.assign(bola,{x:INICIO[0], z:INICIO[1], vx:0, vz:0});
+  tacadas = 0; afundando = 0; fim = false; golpe = 1; mirarNoCaminho();
+  $('denovo').style.display = 'none';
+  verMapa = false; intro = 2.2; giroCam = null; $('mapa').textContent = 'Ver mapa';
+  hud();
+}
+
+function hud() { $('tac').textContent = `Tacadas: ${tacadas}`; }
+
+function aviso(t,ms) {
+  $('msg').textContent = t; $('msg').classList.add('on');
+  if (ms) setTimeout(() => $('msg').classList.remove('on'), ms);
+}
+
+const parada = () => !bola.vx && !bola.vz;
+const pode = () => ligado && parada() && !afundando && !fim && golpe >= 1;
+
+let forcaGolpe = 0;
+function tacar(p) {
+  if (!pode() || p < .05) return;
+  forcaGolpe = p; golpe = 0;   // o taco desce e só então a bola sai
+}
+
+function soltarBola() {
+  const v = .7 + forcaGolpe*5.3;
+  bola.vx = Math.sin(mira)*v; bola.vz = -Math.cos(mira)*v;
+  tacadas++; hud();
+  navigator.vibrate?.(30);
+}
+
+function distSeg(x,z,[ax,az,bx,bz]) {
+  const dx = bx-ax, dz = bz-az, l = dx*dx+dz*dz;
+  const t = l ? Math.max(0,Math.min(1,((x-ax)*dx+(z-az)*dz)/l)) : 0;
+  const px = ax+dx*t, pz = az+dz*t;
+  return {px, pz, d:Math.hypot(x-px,z-pz)};
+}
+
+function fisica(dt) {
+  if (parada() || afundando) return;
+  bola.x += bola.vx*dt; bola.z += bola.vz*dt;
+  for (const s of paredes) {
+    const {px,pz,d} = distSeg(bola.x,bola.z,s);
+    if (d >= R || !d) continue;
+    const nx = (bola.x-px)/d, nz = (bola.z-pz)/d, vn = bola.vx*nx + bola.vz*nz;
+    bola.x = px+nx*R; bola.z = pz+nz*R;
+    if (vn < 0) { bola.vx -= 1.75*vn*nx; bola.vz -= 1.75*vn*nz; }
+  }
+  const v = Math.hypot(bola.vx,bola.vz);
+  if (Math.hypot(bola.x-FURO[0], bola.z-FURO[1]) < .11 && v < 2.6) return entrou();
+  const nv = Math.max(0, v*Math.exp(-.75*dt) - .55*dt);
+  if (nv < .03) { bola.vx = bola.vz = 0; mirarNoCaminho(); return; }
+  bola.vx *= nv/v; bola.vz *= nv/v;
+}
+
+function entrou() {
+  [bola.x,bola.z] = FURO;
+  bola.vx = bola.vz = 0; afundando = .001; total = tacadas; fim = true;
+  navigator.vibrate?.([40,60,80]);
+  aviso(tacadas === 1 ? 'De primeira! ⛳' : 'Caiu! ⛳', 1500);
+  setTimeout(() => { aviso(`Fase completa: ${total} tacada${total>1?'s':''}`); $('denovo').style.display = 'block'; }, 1700);
+}
+
+// Teclado (reserva, caso o celular não conecte)
+let carregando = false, forca = 0, balanco = null, pico = 0, con = null;
+const mostrarForca = p => forca = p;
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' && pode()) mira -= .05;
+  if (e.key === 'ArrowRight' && pode()) mira += .05;
+  if (e.code === 'Space') { e.preventDefault(); if (pode()) carregando = true; }
+});
+addEventListener('keyup', e => {
+  if (e.code === 'Space' && carregando) { carregando = false; tacar(forca); mostrarForca(0); }
+});
+
+// Força: o celular manda o pico do giro (°/s) e a conversão é feita aqui
+function forcaDoPico(v) {
+  const max = 40 + 560 / ($('sens').value/100);
+  return Math.max(0, Math.min(1, (v-40)/(max-40)));
+}
+function mostrarSens() { $('vSens').textContent = $('sens').value + '%'; }
+$('sens').value = (() => { try { return localStorage.getItem('sens') || 100; } catch { return 100; } })();
+$('sens').oninput = () => { mostrarSens(); try { localStorage.setItem('sens',$('sens').value); } catch {} };
+mostrarSens();
+
+const enviar = m => con?.open && con.send(m);
+
+function receber(m) {
+  visto = Date.now();
+  if (!ligado) { ligado = true; $('qr').style.display = 'none'; }
+  if (m.t === 'mira' && pode()) mira += m.d*Math.PI/180;
+  else if (m.t === 'balanco' && pode()) { balanco = m.a; forca = forcaDoPico(m.pico); }
+  else if (m.t === 'tacada') {
+    const f = forcaDoPico(m.pico);
+    balanco = null; forca = 0;
+    if (pode() && f > 0) {
+      $('ultima').textContent = `Última tacada: ${Math.round(f*100)}% (pico ${Math.round(m.pico)} °/s)`;
+      tacar(f);
+    }
+  }
+  else if (m.t === 'denovo' && fim) $('denovo').click();
+}
+
+// o celular manda um sinal por segundo; sem ele, a tela volta a mostrar o código
+let visto = 0;
+function desligar() { ligado = false; balanco = null; forca = 0; $('qr').style.display = 'flex'; }
+setInterval(() => { if (ligado && Date.now() - visto > 5000) desligar(); }, 1000);
+
+function abrirSala() {
+  const peer = new Peer('golfe-' + Math.random().toString(36).slice(2,10));
+  peer.on('open', id => {
+    const url = new URL('controle.html?sala=' + id, location.href).href;
+    $('qrTitulo').textContent = 'Leia o código com o celular';
+    $('codigo').innerHTML = '';
+    new QRCode($('codigo'), {text:url, width:180, height:180});
+    $('link').textContent = url; $('link').href = url;
+  });
+  peer.on('connection', c => {
+    con?.close(); con = c;
+    c.on('open', () => { if (con !== c) return; visto = Date.now(); ligado = true; $('qr').style.display = 'none'; });
+    c.on('data', m => { if (con === c) receber(m); });
+    c.on('close', () => { if (con === c) desligar(); });
+  });
+  peer.on('disconnected', () => peer.reconnect());
+  peer.on('error', e => { if (!ligado) $('qrTitulo').textContent = 'Falha na conexão (' + e.type + '). Recarregue a página.'; });
+}
+
+$('mapa').onclick = () => { verMapa = !verMapa; intro = 0; $('mapa').textContent = verMapa ? 'Voltar ao taco' : 'Ver mapa'; };
+$('denovo').onclick = () => { $('msg').classList.remove('on'); carregar(); };
+
+let ultimoEstado = '';
+function avisarCelular() {
+  const m = {t:'estado', pode:!!pode(), tacadas, fim};
+  const k = JSON.stringify(m) + !!con?.open;
+  if (k !== ultimoEstado) { ultimoEstado = k; enviar(m); }
+}
+
+let antes = performance.now();
+function laco(agora) {
+  const dt = Math.min(.033,(agora-antes)/1000); antes = agora;
+  if (carregando) mostrarForca(Math.min(1,forca+dt*.8));
+  if (golpe < 1) { golpe = Math.min(1, golpe+dt*7); if (golpe >= 1) { golpe = 1; soltarBola(); } }
+  for (let i=0;i<10;i++) fisica(dt/10);
+  if (afundando) afundando = Math.min(1, afundando+dt*3);
+  malhaBola.position.set(bola.x, PISO + R - afundando*.14, bola.z);
+  if (pas) pas.rotation.z += dt*1.4;
+
+  // taco: recua com a força puxada no celular e desce na tacada
+  const mostrar = !afundando && !fim && parada();
+  taco.visible = mostrar;
+  if (mostrar) {
+    taco.position.set(bola.x - Math.sin(mira)*(R+.035), PISO, bola.z + Math.cos(mira)*(R+.035));
+    taco.rotation.y = -mira;
+    const recuo = golpe < 1 ? forcaGolpe*(1-golpe) : balanco !== null ? balanco/1.25 : forca;
+    const eixo = taco.children[0];
+    // gira em torno do topo do taco, como um pêndulo
+    const a = recuo*1.25, L = .42;
+    eixo.rotation.x = -a;
+    eixo.position.set(0, L*(1-Math.cos(a)), L*Math.sin(a));
+  }
+  pontos.forEach((p,i) => {
+    const d = .18 + i*(.09 + forca*.08);
+    p.visible = pode();
+    p.position.set(bola.x+Math.sin(mira)*d, PISO+.03, bola.z-Math.cos(mira)*d);
+  });
+  moverCamera(dt);
+  avisarCelular();
+  render.render(cena,camera);
+  requestAnimationFrame(laco);
+}
+
+(async () => {
+  try {
+    if (!temWebGL) throw new Error('sem three.js');
+    await montarCena();
+    new ResizeObserver(ajustar).observe($('c'));
+    carregar(); ajustar();
+    requestAnimationFrame(laco);
+    abrirSala();
+  } catch (err) {
+    console.error(err);
+    $('qrTitulo').textContent = 'Não foi possível carregar o jogo. Recarregue a página.';
+  }
+})();
+</script>
+</body>
+</html>
