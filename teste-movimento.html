@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Teste de tacada</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0e1320;color:#eef2ff;font:15px/1.4 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;gap:10px;padding:14px;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+  button{font:inherit;font-weight:700;border:0;border-radius:16px;padding:12px}
+  #aviso{text-align:center;color:#93a0bd}
+  #campo{flex:1;position:relative;background:#47a961;border:8px solid #f29468;border-radius:16px;overflow:hidden;min-height:180px}
+  #furo,#bola{position:absolute;width:22px;height:22px;border-radius:50%;left:50%;margin-left:-11px}
+  #furo{background:#0a0d12;top:22%}
+  #bola{background:#fff;bottom:24px;z-index:2}
+  #linha{position:absolute;left:50%;bottom:35px;width:3px;margin-left:-1.5px;height:90px;transform-origin:bottom;border-left:3px dotted #fff}
+  #dados{display:flex;gap:8px;text-align:center}
+  #dados div{flex:1;background:#171e30;border-radius:12px;padding:6px}
+  #dados b{display:block;font-size:20px}
+  #dados small{color:#93a0bd}
+  #ativar{background:#c6f36b;color:#17210a}
+  #centro{background:#2c3550;color:#eef2ff}
+  #segure{background:#f29468;color:#2a1206;height:110px;font-size:18px;touch-action:none}
+  #segure.on{background:#c6f36b}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+  <p id="aviso">Segure o celular firme e tenha espaço em volta.</p>
+  <div id="campo"><div id="furo"></div><div id="linha"></div><div id="bola"></div></div>
+  <div id="dados">
+    <div><b id="vMira">0°</b><small>mira</small></div>
+    <div><b id="vForca">0%</b><small>força</small></div>
+    <div><b id="vPico">0</b><small>pico (°/s)</small></div>
+  </div>
+  <button id="ativar">Ativar sensor de movimento</button>
+  <button id="centro" hidden>Zerar mira</button>
+  <button id="segure" hidden>Segure aqui, balance e solte</button>
+<script>
+const $ = id => document.getElementById(id);
+const MIN = 40, MAX = 600;   // velocidade do giro (°/s) para 0% e 100% de força
+let alfa = 0, zero = null, mira = 0, segurando = false, pico = 0, recebeu = false, rolando = false;
+
+function orientacao(e) {
+  if (e.alpha === null) return;
+  alfa = e.alpha;
+  if (zero === null) zero = alfa;
+  if (segurando || rolando) return;   // a mira trava durante a tacada
+  const d = ((alfa - zero + 540) % 360) - 180;
+  mira = Math.max(-60, Math.min(60, -d));
+  $('linha').style.transform = `rotate(${mira}deg)`;
+  $('vMira').textContent = Math.round(mira) + '°';
+}
+
+function movimento(e) {
+  const r = e.rotationRate;
+  if (!r || r.alpha === null) return;
+  recebeu = true;
+  if (segurando) pico = Math.max(pico, Math.hypot(r.alpha, r.beta, r.gamma));
+}
+
+$('ativar').onclick = async () => {
+  try {
+    for (const Ev of [window.DeviceMotionEvent, window.DeviceOrientationEvent])
+      if (Ev?.requestPermission && await Ev.requestPermission() !== 'granted') throw new Error('negado');
+  } catch (err) {
+    $('aviso').textContent = 'O acesso ao sensor foi negado. Recarregue a página e permita.';
+    return;
+  }
+  addEventListener('devicemotion', movimento);
+  addEventListener('deviceorientation', orientacao);
+  $('ativar').hidden = true;
+  setTimeout(() => {
+    if (!recebeu) { $('aviso').textContent = 'Nenhum dado do sensor. Abra no celular, por um endereço https.'; $('ativar').hidden = false; return; }
+    $('centro').hidden = $('segure').hidden = false;
+    $('aviso').textContent = 'Aponte para mirar. Depois segure o botão e faça a tacada.';
+  }, 1200);
+};
+
+$('centro').onclick = () => { zero = alfa; };
+
+const botao = $('segure');
+botao.addEventListener('contextmenu', e => e.preventDefault());
+botao.addEventListener('pointerdown', e => {
+  if (rolando) return;
+  botao.setPointerCapture(e.pointerId);
+  segurando = true; pico = 0; botao.classList.add('on');
+});
+function soltar() {
+  if (!segurando) return;
+  segurando = false; botao.classList.remove('on');
+  const f = Math.max(0, Math.min(1, (pico - MIN) / (MAX - MIN)));
+  $('vPico').textContent = Math.round(pico);
+  $('vForca').textContent = Math.round(f * 100) + '%';
+  if (f > 0) tacar(f);
+}
+botao.addEventListener('pointerup', soltar);
+botao.addEventListener('pointercancel', soltar);
+
+function tacar(f) {
+  rolando = true;
+  navigator.vibrate?.(40);
+  const alto = $('campo').clientHeight, dist = f * alto * 1.05, rad = mira * Math.PI / 180;
+  const x = Math.sin(rad) * dist, y = Math.cos(rad) * dist;
+  const anim = $('bola').animate([{transform:'translate(0,0)'},{transform:`translate(${x}px,${-y}px)`}],
+    {duration: 1100, easing: 'cubic-bezier(.15,.7,.3,1)', fill: 'forwards'});
+  anim.onfinish = () => {
+    const b = $('bola').getBoundingClientRect(), h = $('furo').getBoundingClientRect();
+    if (Math.hypot(b.x - h.x, b.y - h.y) < 26) $('aviso').textContent = 'Caiu! ⛳';
+    else $('aviso').textContent = y > alto - b.height - 24 - alto * .22 ? 'Passou do buraco' : 'Tente de novo';
+    setTimeout(() => { anim.cancel(); rolando = false; }, 900);
+  };
+}
+</script>
+</body>
+</html>
