@@ -39,7 +39,10 @@
   <button id="mapa">Ver mapa</button>
   <div id="cred">Modelos 3D: Kenney (CC0)</div>
   <div id="painel"><span id="diag">Celular: sem sinal ainda</span><span id="ultima">Última tacada: ainda nenhuma</span>
-    <label>Força da tacada <span id="vSens"></span><br><input id="sens" type="range" min="50" max="200" step="5" value="100"></label></div>
+    <label>Força da tacada <span id="vSens"></span><br><input id="sens" type="range" min="50" max="200" step="5" value="100"></label>
+    <label>Sensibilidade da mira <span id="vSensMira"></span><br><input id="sensMira" type="range" min="30" max="200" step="5" value="100"></label>
+    <button id="gravar">Gravar treino (2 min)</button></div>
+  <div id="treino" role="status"></div>
   <button id="denovo">Jogar de novo</button>
   <div id="qr">
     <strong id="qrTitulo">Carregando o campo…</strong>
@@ -53,6 +56,10 @@
   #painel{position:absolute;left:12px;bottom:10px;background:#0e1320cc;color:#eef2ff;border-radius:14px;padding:8px 12px;font-size:13px;display:flex;flex-direction:column;gap:4px}
   #painel input{width:170px;accent-color:#c6f36b}
   #link{color:#c6f36b;font-size:12px;word-break:break-all;max-width:340px}
+  #painel button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:7px 10px;background:#c6f36b;color:#17210a;cursor:pointer}
+  #treino{position:absolute;left:50%;top:64px;transform:translateX(-50%);background:#0e1320ee;color:#eef2ff;border-radius:16px;padding:14px 20px;text-align:center;font-size:20px;font-weight:700;width:min(560px,calc(100% - 32px));display:none}
+  #treino small{display:block;font-size:13px;font-weight:400;color:#b9c4de}
+  #treino a{display:inline-block;margin-top:8px;background:#c6f36b;color:#17210a;border-radius:10px;padding:8px 14px;font-size:15px}
   #codigo{background:#fff;padding:12px;border-radius:12px;min-width:204px;min-height:204px}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -305,30 +312,98 @@ function forcaDoPico(v) {
   const max = 40 + 560 / ($('sens').value/100);
   return Math.max(0, Math.min(1, (v-40)/(max-40)));
 }
-function mostrarSens() { $('vSens').textContent = $('sens').value + '%'; }
-$('sens').value = (() => { try { return localStorage.getItem('sens') || 100; } catch { return 100; } })();
-$('sens').oninput = () => { mostrarSens(); try { localStorage.setItem('sens',$('sens').value); } catch {} };
-mostrarSens();
+for (const [id,rot] of [['sens','vSens'],['sensMira','vSensMira']]) {
+  try { $(id).value = localStorage.getItem(id) || 100; } catch {}
+  const mostra = () => $(rot).textContent = $(id).value + '%';
+  $(id).oninput = () => { mostra(); try { localStorage.setItem(id,$(id).value); } catch {} };
+  mostra();
+}
 
 const enviar = m => con?.open && con.send(m);
 
 function receber(m) {
   visto = Date.now();
   if (!ligado) { ligado = true; $('qr').style.display = 'none'; }
-  if (m.t === 'mira' && pode()) mira += m.d*Math.PI/180;
+  if (m.t === 'mira' && pode()) mira += m.d*Math.PI/180*$('sensMira').value/100;
   else if (m.t === 'balanco' && pode()) { if (balanco === null) balancoVis = 0; balanco = m.a; }
   else if (m.t === 'solta') balanco = null;
   else if (m.t === 'mao') empunhar(m.canhoto);
-  else if (m.t === 'diag') $('diag').textContent = 'Celular: ' + m.texto;
+  else if (m.t === 'vivo' && m.p) enviar({t:'eco', p:m.p});
+  else if (m.t === 'cru') fita?.cru.push(...m.d);
+  else if (m.t === 'calibrou' && PASSOS[passo]?.tipo === 'calibrar') proximoPasso();
+  else if (m.t === 'nota' && PASSOS[passo]?.tipo === 'tacada') proximoPasso(m.n);
+  else if (m.t === 'diag') { $('diag').textContent = 'Celular: ' + m.texto; fita?.diag.push(m.texto); }
   else if (m.t === 'tacada') {
     balanco = null;
     if (!pode()) return;
     forcaGolpe = Math.max(.05, forcaDoPico(m.v));
     $('ultima').textContent = `Última tacada: ${Math.round(forcaGolpe*100)}% (${Math.round(m.v)} °/s)`;
+    fita?.tacadas.push({passo, em:m.em, v:m.v, forca:forcaGolpe, mira});
     soltarBola();                      // o celular já passou pela bola: sai na hora
   }
   else if (m.t === 'denovo' && fim) $('denovo').click();
 }
+
+// Treino gravado: uma sequência curta de movimentos, salva num arquivo para ajustar a tacada
+const tac = (nome, dica) => ({tipo:'tacada', nome, texto:`Tacada ${nome}: ${dica}. Depois marque como ficou.`});
+const PASSOS = [
+  {tipo:'calibrar', nome:'teste', texto:'Segure o botão azul, leve o celular para trás e solte.'},
+  {tipo:'tempo', nome:'parado', s:4, texto:'Fique parado na posição de tacada.'},
+  {tipo:'tempo', nome:'mira direita', s:8, alvo:10, texto:'Gire o punho até apontar para o disco amarelo e fique ali.'},
+  {tipo:'tempo', nome:'mira esquerda', s:8, alvo:-20, texto:'De novo: aponte para o disco amarelo e fique ali.'},
+  ...Array(3).fill(tac('FRACA','só um toque')),
+  ...Array(3).fill(tac('MÉDIA','um balanço normal')),
+  ...Array(3).fill(tac('FORTE','com vontade, segurando firme'))
+];
+let passo = -1, fita = null, relogio = null, disco = null;
+
+function bolaNoInicio() {
+  Object.assign(bola,{x:INICIO[0], z:INICIO[1], vx:0, vz:0});
+  afundando = 0; fim = false; passagem = null; balanco = null; verMapa = false; intro = 0;
+  mirarNoCaminho();
+}
+function proximoPasso(nota) {
+  clearInterval(relogio);
+  if (passo >= 0) Object.assign(fita.passos[passo], {nota, miraFim:mira});
+  const p = PASSOS[++passo];
+  if (disco) disco.visible = false;
+  if (!p) return fimDoTreino();
+  bolaNoInicio();
+  const reg = {nome:p.nome, miraInicio:mira};
+  if (p.alvo) {
+    reg.alvo = mira + p.alvo*Math.PI/180;
+    disco = disco || cena.add(new THREE.Mesh(new THREE.CylinderGeometry(.07,.07,.01,24), new THREE.MeshBasicMaterial({color:0xffd23f}))).children.slice(-1)[0];
+    disco.position.set(bola.x+Math.sin(reg.alvo)*.75, PISO+.01, bola.z-Math.cos(reg.alvo)*.75);
+    disco.visible = true;
+  }
+  fita.passos.push(reg);
+  enviar({t:'passo', i:passo, tipo:p.tipo, texto:p.texto});
+  let falta = p.s;
+  const mostrar = () => { $('treino').innerHTML = `<small>Treino ${passo+1} de ${PASSOS.length}${falta ? ' · ' + falta + ' s' : ''}</small>${p.texto}`; };
+  mostrar(); $('treino').style.display = 'block';
+  if (p.s) relogio = setInterval(() => { falta--; falta ? mostrar() : proximoPasso(); }, 1000);
+}
+function fimDoTreino() {
+  passo = -1; enviar({t:'passo', i:-1});
+  setTimeout(() => {      // espera as últimas leituras chegarem
+    const url = URL.createObjectURL(new Blob([JSON.stringify(fita)],{type:'application/json'}));
+    $('treino').innerHTML = `<small>Treino gravado. O arquivo fica só no seu computador.</small><a href="${url}" download="treino-golfe.json">Baixar treino-golfe.json</a>`;
+    $('gravar').textContent = 'Gravar treino (2 min)';
+    fita = null; bolaNoInicio();
+  }, 600);
+}
+$('gravar').onclick = () => {
+  if (fita) {               // cancelar
+    clearInterval(relogio); fita = null; passo = -1; enviar({t:'passo', i:-1});
+    if (disco) disco.visible = false;
+    $('treino').style.display = 'none'; $('gravar').textContent = 'Gravar treino (2 min)'; return;
+  }
+  if (!ligado) return;
+  fita = {versao:4, quando:new Date().toISOString(), forca:+$('sens').value, sensMira:+$('sensMira').value,
+    colunas:'t alfa beta gama rAlfa rBeta rGama ax ay az fase segurando passo', diag:[], passos:[], tacadas:[], cru:[]};
+  $('gravar').textContent = 'Cancelar treino';
+  passo = -1; proximoPasso();
+};
 
 // o celular manda um sinal por segundo; sem ele, a tela volta a mostrar o código
 let visto = 0;

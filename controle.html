@@ -17,6 +17,9 @@
   #segure.off{opacity:.35}
   #opcoes{display:flex;gap:10px}
   #opcoes button{flex:1;background:#222b40;font-size:14px}
+  #nota{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  #nota button{background:#33405f;padding:16px 8px}
+  #nota button:first-child{grid-column:1/3;background:#c6f36b;color:#17210a}
   #diag{color:#93a0bd;font-size:12px}
   [hidden]{display:none!important}
 </style>
@@ -26,6 +29,11 @@
   <p id="dica">Segure o celular firme e tenha espaço em volta.</p>
   <button id="ativar" disabled>Ativar sensor de movimento</button>
   <button id="segure" hidden></button>
+  <div id="nota" hidden>
+    <button data-n="boa">Ficou boa</button>
+    <button data-n="fraca">Fraca demais</button><button data-n="forte">Forte demais</button>
+    <button data-n="nao bateu">Não bateu</button><button data-n="hora errada">Bateu na hora errada</button>
+  </div>
   <button id="denovo" hidden>Jogar de novo</button>
   <p id="diag"></p>
   <div id="opcoes"><button id="mao"></button><button id="refazer" hidden>Refazer teste</button></div>
@@ -44,7 +52,19 @@ let hist = [], miraHist = [], miraAcum = 0, giroSuave = 0, tAntes = 0, ultimoEnv
 try { canhoto = localStorage.getItem('canhoto') === '1'; } catch {}
 
 const enviar = m => con?.open && con.send(m);
-setInterval(() => enviar({t:'vivo'}), 1000);
+setInterval(() => enviar({t:'vivo', p:performance.now()}), 1000);
+
+/* ---------- treino gravado: manda as leituras cruas do sensor para o computador ---------- */
+let treino = null, cru = [], mov = [], atraso = 0;
+const num = (v,c=2) => v == null ? null : +v.toFixed(c);
+function gravar(e, agora) {
+  if (treino) cru.push([num(agora,1), num(e.alpha), num(e.beta), num(e.gamma), ...mov, fase, q0 ? 1 : 0, treino.i]);
+}
+function movimento(e) {
+  const r = e.rotationRate || {}, a = e.accelerationIncludingGravity || {};
+  mov = [num(r.alpha,1), num(r.beta,1), num(r.gamma,1), num(a.x), num(a.y), num(a.z)];
+}
+setInterval(() => { if (cru.length) { enviar({t:'cru', d:cru}); cru = []; } }, 250);
 addEventListener('pagehide', () => con?.close());
 
 // Linha de diagnóstico, também mostrada no computador
@@ -52,7 +72,7 @@ let erro = '';
 addEventListener('error', e => erro = e.message);
 addEventListener('unhandledrejection', e => erro = String(e.reason?.message || e.reason));
 setInterval(() => {
-  const t = `v3 · sensor ${leituras}/s · ${fase}${q0 ? ' (segurando ' + Math.round(balanco().graus) + '°)' : ''}${erro ? ' · erro: ' + erro : ''}`;
+  const t = `v4 · sensor ${leituras}/s · atraso ${atraso} ms · ${fase}${q0 ? ' (segurando ' + Math.round(balanco().graus) + '°)' : ''}${erro ? ' · erro: ' + erro : ''}`;
   leituras = 0; $('diag').textContent = t; enviar({t:'diag', texto:t});
 }, 1000);
 
@@ -65,6 +85,12 @@ else {
     con = peer.connect(sala, {reliable:true});
     con.on('open', () => { $('estado').textContent = '● Conectado'; $('ativar').disabled = false; enviar({t:'mao', canhoto}); });
     con.on('data', m => {
+      if (m.t === 'eco') { atraso = Math.round((performance.now()-m.p)/2); return; }
+      if (m.t === 'passo') {
+        treino = m.i < 0 ? null : m;
+        if (treino?.tipo === 'calibrar') irPara('calibrar'); else desenhar();
+        return;
+      }
       if (m.t !== 'estado') return;
       $('tac').textContent = `Tacadas: ${m.tacadas}`;
       podeJogar = m.pode;
@@ -88,7 +114,8 @@ let aviso = '';
 function desenhar() {
   const b = $('segure'), livre = podeJogar || fase === 'calibrar' || fase === 'espera';
   $('dica').textContent = $('segure').hidden ? $('dica').textContent
-    : aviso || (livre ? TEXTO[fase][0] : 'Espere a bola parar.');
+    : aviso || (treino && fase === 'mirar' ? treino.texto : livre ? TEXTO[fase][0] : 'Espere a bola parar.');
+  $('nota').hidden = !(treino?.tipo === 'tacada' && !q0);
   b.textContent = livre ? TEXTO[fase][1] : '…';
   b.className = !livre ? 'off' : fase === 'calibrar' ? 'calibrar' : fase === 'mirar' ? '' : 'on';
   $('mao').textContent = canhoto ? 'Canhoto (trocar)' : 'Destro (trocar)';
@@ -120,7 +147,7 @@ function leitura(e) {
   qAntes = q; q = lerOrientacao(e);
   if (!qAntes) { tAntes = agora; return; }
   const dt = Math.max(.004, Math.min(.1,(agora-tAntes)/1000)); tAntes = agora;
-  leituras++;
+  leituras++; gravar(e, agora);
   if (!q0 && (fase === 'mirar' || fase === 'calibrar')) mirar(agora, dt);
   else if (q0 && fase !== 'espera') balancar(agora);
 }
@@ -156,7 +183,7 @@ function balancar(agora) {
   if (fase === 'recuo' && a <= BOLA) {
     const v = velocidade();
     if (v >= MINIMA) {
-      enviar({t:'tacada', v}); navigator.vibrate?.(40);
+      enviar({t:'tacada', v, em:num(agora,1)}); navigator.vibrate?.(40);
       irPara('espera', 'Bateu!'); return;
     }
     irPara('armado', 'Muito devagar, não bateu. Leve o braço para trás de novo.');
@@ -189,10 +216,11 @@ botao.addEventListener('pointerdown', e => {
 });
 function soltar(e) {
   if (!q0 || e.pointerId !== dedo) return;
+  if (treino?.tipo === 'calibrar' && fase === 'espera') enviar({t:'calibrou'});
   q0 = null; giroSuave = 0; miraHist = []; miraAcum = 0;
   enviar({t:'solta'});
   if (fase === 'calibrar') irPara('calibrar', 'Foi pouco. Segure e leve o celular mais para trás.');
-  else irPara('mirar', fase === 'espera' ? '' : 'Cancelada, não contou. Gire o punho para mirar.');
+  else irPara('mirar', fase === 'espera' || treino ? '' : 'Cancelada, não contou. Gire o punho para mirar.');
 }
 botao.addEventListener('pointerup', soltar);
 botao.addEventListener('pointercancel', soltar);
@@ -203,6 +231,7 @@ $('mao').onclick = () => {
   enviar({t:'mao', canhoto});
   irPara('calibrar');   // o "para trás" muda de lado
 };
+document.querySelectorAll('#nota button').forEach(b => b.onclick = () => enviar({t:'nota', n:b.dataset.n}));
 $('refazer').onclick = () => irPara('calibrar');
 $('denovo').onclick = () => enviar({t:'denovo'});
 
@@ -212,6 +241,8 @@ $('ativar').onclick = async () => {
   } catch {
     $('dica').textContent = 'O acesso ao sensor foi negado. Recarregue e permita.'; return;
   }
+  await window.DeviceMotionEvent?.requestPermission?.().catch(() => {});
+  addEventListener('devicemotion', movimento);
   addEventListener('deviceorientation', leitura);
   navigator.wakeLock?.request('screen').catch(() => {});
   // tela cheia e em pé: balançar o celular não pode girar a página
