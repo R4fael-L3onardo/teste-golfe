@@ -46,7 +46,8 @@ const RECUO = 20, BOLA = 5, MINIMA = 60;   // graus para valer o recuo, ponto da
 let con = null, podeJogar = false, canhoto = false;
 let fase = 'calibrar';                     // calibrar | mirar | armado | recuo | espera (até soltar o dedo)
 let q = null, qAntes = null, q0 = null;    // orientação agora, na leitura anterior e com a bola marcada
-let costas = null;                         // eixo horizontal do movimento "para trás"
+let costasCel = null, costas = null;       // eixo do movimento "para trás": visto pelo celular (vira junto com o corpo) e na sala
+let pausada = false;                       // celular levantado: a mira fica parada enquanto a pessoa se ajeita
 let dedo = null, leituras = 0;
 let hist = [], miraHist = [], miraAcum = 0, giroSuave = 0, tAntes = 0, ultimoEnvio = 0;
 try { canhoto = localStorage.getItem('canhoto') === '1'; } catch {}
@@ -72,7 +73,7 @@ let erro = '';
 addEventListener('error', e => erro = e.message);
 addEventListener('unhandledrejection', e => erro = String(e.reason?.message || e.reason));
 setInterval(() => {
-  const t = `v4 · sensor ${leituras}/s · atraso ${atraso} ms · ${fase}${q0 ? ' (segurando ' + Math.round(balanco().graus) + '°)' : ''}${erro ? ' · erro: ' + erro : ''}`;
+  const t = `v5 · sensor ${leituras}/s · atraso ${atraso} ms · ${fase}${q0 ? ' (segurando ' + Math.round(balanco().graus) + '°)' : ''}${erro ? ' · erro: ' + erro : ''}`;
   leituras = 0; $('diag').textContent = t; enviar({t:'diag', texto:t});
 }, 1000);
 
@@ -105,7 +106,7 @@ else {
 /* ---------- tela ---------- */
 const TEXTO = {
   calibrar: ['Fique de lado para a tela, com o celular apontado para o chão, como um taco.', 'Teste: segure aqui e leve o celular para trás'],
-  mirar:    ['Gire o punho para mirar.', 'Segure para travar a mira'],
+  mirar:    ['Gire o punho ou o corpo para mirar.', 'Segure para travar a mira'],
   armado:   ['Mira travada. Leve o braço para trás.', 'Continue segurando'],
   recuo:    ['Agora desça o braço e bata na bola!', 'Continue segurando'],
   espera:   ['', 'Solte o dedo']
@@ -114,6 +115,7 @@ let aviso = '';
 function desenhar() {
   const b = $('segure'), livre = podeJogar || fase === 'calibrar' || fase === 'espera';
   $('dica').textContent = $('segure').hidden ? $('dica').textContent
+    : pausada && fase === 'mirar' && podeJogar ? 'Mira pausada. Ajeite o corpo e aponte o celular para o chão para voltar a mirar.'
     : aviso || (treino && fase === 'mirar' ? treino.texto : livre ? TEXTO[fase][0] : 'Espere a bola parar.');
   $('nota').hidden = !(treino?.tipo === 'tacada' && !q0);
   b.textContent = livre ? TEXTO[fase][1] : '…';
@@ -133,6 +135,8 @@ function lerOrientacao(e) {
   const cx=Math.cos(x), cy=Math.cos(y), cz=Math.cos(z), sx=Math.sin(x), sy=Math.sin(y), sz=Math.sin(z);
   return [cx*cy*cz-sx*sy*sz, sx*cy*cz-cx*sy*sz, cx*sy*cz+sx*cy*sz, cx*cy*sz+sx*sy*cz];
 }
+const girar = (r,v) => mul(mul(r,[0,...v]),inv(r)).slice(1);
+const paraBaixo = () => -2*(q[2]*q[3]+q[0]*q[1]);        // 1 = apontado para o chão, 0 = deitado, -1 = de pé
 // Balanço desde a marca da bola, já sem o giro em torno da vertical (punho ou corpo virando)
 function balanco() {
   const d = curto(mul(q, inv(q0)));
@@ -152,13 +156,14 @@ function leitura(e) {
   else if (q0 && fase !== 'espera') balancar(agora);
 }
 
-// Mira: giro do punho em torno do comprimento do celular
+// Mira: quanto o celular virou em torno da vertical, tanto faz se foi o punho ou o corpo
 function mirar(agora, dt) {
-  const d = curto(mul(inv(qAntes), q));
-  const paraCima = 2*(q[2]*q[3]+q[0]*q[1]) > .5;               // celular de pé inverte o sentido
-  const giro = 2*d[2]/GRAU * (paraCima ? -1 : 1);
+  const b = paraBaixo(), p = pausada ? b < .35 : b < .2;
+  if (p !== pausada) { pausada = p; enviar({t:'pausa', p}); desenhar(); }
+  if (pausada) { miraHist = []; return; }
+  const giro = -2*curto(mul(q, inv(qAntes)))[3]/GRAU;
   giroSuave += (Math.abs(giro)/dt - giroSuave)*.3;
-  const passo = giro * Math.max(0, Math.min(1,(giroSuave-2)/12)); // parado não treme; devagar fica fino
+  const passo = giro * Math.max(0, Math.min(1,(giroSuave-1)/5)); // parado não treme
   miraAcum += passo;
   miraHist.push([agora,passo]);
   while (miraHist[0] && agora-miraHist[0][0] > 150) miraHist.shift();
@@ -168,12 +173,12 @@ function mirar(agora, dt) {
 function balancar(agora) {
   const b = balanco();
   if (fase === 'calibrar') {
-    if (b.graus > 35) { costas = b.eixo; navigator.vibrate?.(60); irPara('espera', 'Pronto, entendi o teu lado!'); }
+    if (b.graus > 35) { costasCel = girar(inv(q0),[...b.eixo,0]); navigator.vibrate?.(60); irPara('espera', 'Pronto, entendi o teu lado!'); }
     if (agora-ultimoEnvio > 25) { enviar({t:'balanco', a:b.graus*GRAU}); ultimoEnvio = agora; }
     return;
   }
-  // confere o lado de novo a cada recuo, para aceitar pequenas mudanças de posição
-  if (fase === 'armado' && b.graus > RECUO && b.eixo[0]*costas[0]+b.eixo[1]*costas[1] > .5) {
+  // só separa trás de frente; o eixo exato sai do próprio recuo
+  if (fase === 'armado' && b.graus > RECUO && b.eixo[0]*costas[0]+b.eixo[1]*costas[1] > .1) {
     costas = b.eixo; irPara('recuo'); hist = [];
   }
   const a = 2*Math.atan2(b.x*costas[0]+b.y*costas[1], b.w)/GRAU;
@@ -212,6 +217,9 @@ botao.addEventListener('pointerdown', e => {
   enviar({t:'mira', d:miraAcum - miraHist.reduce((s,m) => s+m[1],0)});
   miraAcum = 0; miraHist = [];
   enviar({t:'balanco', a:0});
+  // o lado de trás acompanha a posição em que a pessoa está agora
+  const c = girar(q0, costasCel), n = Math.hypot(c[0],c[1]) || 1;
+  costas = [c[0]/n, c[1]/n];
   irPara('armado');
 });
 function soltar(e) {
@@ -220,7 +228,7 @@ function soltar(e) {
   q0 = null; giroSuave = 0; miraHist = []; miraAcum = 0;
   enviar({t:'solta'});
   if (fase === 'calibrar') irPara('calibrar', 'Foi pouco. Segure e leve o celular mais para trás.');
-  else irPara('mirar', fase === 'espera' || treino ? '' : 'Cancelada, não contou. Gire o punho para mirar.');
+  else irPara('mirar', fase === 'espera' || treino ? '' : 'Cancelada, não contou. Gire o punho ou o corpo para mirar.');
 }
 botao.addEventListener('pointerup', soltar);
 botao.addEventListener('pointercancel', soltar);
